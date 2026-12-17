@@ -1,0 +1,6 @@
+<Window x:Class="StreamForge.Desktop.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="StreamForge"
+        Width="800"
+        Height="480" />

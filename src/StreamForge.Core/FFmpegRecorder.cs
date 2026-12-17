@@ -1,0 +1,203 @@
+using System.ComponentModel;
+using System.Diagnostics;
+
+namespace StreamForge.Core;
+
+public sealed class FFmpegRecorder
+{
+    private static readonly TimeSpan VersionTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(15);
+
+    private readonly string executable;
+
+    public FFmpegRecorder(string? executablePath = null)
+    {
+        executable = executablePath is null ? "ffmpeg" : Path.GetFullPath(executablePath);
+    }
+
+    public async Task<string> GetVersionAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        using var process = StartProcess(["-version"], redirectOutput: true);
+        Task<string> output = process.StandardOutput.ReadToEndAsync();
+        Task drainErrors = process.StandardError.BaseStream.CopyToAsync(Stream.Null);
+        Task exit = process.WaitForExitAsync();
+
+        try
+        {
+            await exit.WaitAsync(VersionTimeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException exception)
+        {
+            await KillAsync(process, exit).ConfigureAwait(false);
+            throw new TimeoutException("O FFmpeg não respondeu à consulta de versão.", exception);
+        }
+        catch (OperationCanceledException)
+        {
+            await KillAsync(process, exit).ConfigureAwait(false);
+            throw;
+        }
+        finally
+        {
+            await Task.WhenAll(output, drainErrors).ConfigureAwait(false);
+        }
+
+        using var lines = new StringReader(await output.ConfigureAwait(false));
+        string? version = lines.ReadLine();
+        if (process.ExitCode != 0 || version?.StartsWith("ffmpeg version ", StringComparison.Ordinal) != true)
+        {
+            throw new InvalidOperationException("O executável indicado não retornou uma versão válida do FFmpeg.");
+        }
+
+        return version;
+    }
+
+    /// <summary>
+    /// Records an HLS source until it ends or the stop token requests a graceful stop.
+    /// A successful stop saves the recording at the requested path.
+    /// </summary>
+    public async Task RecordAsync(string sourceUrl, string outputPath, CancellationToken stopToken = default)
+    {
+        if (!Uri.TryCreate(sourceUrl, UriKind.Absolute, out Uri? source)
+            || (source.Scheme != Uri.UriSchemeHttp && source.Scheme != Uri.UriSchemeHttps))
+        {
+            throw new ArgumentException("Informe uma URL HLS HTTP ou HTTPS válida.", nameof(sourceUrl));
+        }
+
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
+        string destination = Path.GetFullPath(outputPath);
+        if (!Path.GetExtension(destination).Equals(".mkv", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException("Use a extensão .mkv no arquivo de saída.", nameof(outputPath));
+        }
+
+        string directory = Path.GetDirectoryName(destination)!;
+        if (!Directory.Exists(directory))
+        {
+            throw new DirectoryNotFoundException($"A pasta de destino não existe: {directory}");
+        }
+
+        if (File.Exists(destination) || Directory.Exists(destination))
+        {
+            throw new IOException($"O caminho de destino já existe: {destination}");
+        }
+
+        stopToken.ThrowIfCancellationRequested();
+        string workingPath = Path.Combine(directory, $".{Guid.NewGuid():N}.partial.mkv");
+        using var process = StartProcess(
+            [
+                "-hide_banner", "-loglevel", "error", "-nostats", "-n", "-stdin",
+                "-protocol_whitelist", "http,https,tcp,tls,crypto", "-f", "hls", "-i", sourceUrl,
+                "-c", "copy", "-abort_on", "empty_output", "-f", "matroska", workingPath
+            ],
+            redirectInput: true);
+
+        // FFmpeg diagnostics can include the source URL and its credentials.
+        Task drainErrors = process.StandardError.BaseStream.CopyToAsync(Stream.Null);
+        Task exit = process.WaitForExitAsync();
+        try
+        {
+            await exit.WaitAsync(stopToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
+        {
+            await StopAsync(process, exit, workingPath).ConfigureAwait(false);
+        }
+        finally
+        {
+            await drainErrors.ConfigureAwait(false);
+        }
+
+        var recording = new FileInfo(workingPath);
+        if (process.ExitCode != 0 || !recording.Exists || recording.Length == 0)
+        {
+            throw new IOException($"O FFmpeg não concluiu a gravação (código {process.ExitCode})."
+                + (recording.Exists ? $" O arquivo parcial está em {workingPath}." : string.Empty));
+        }
+
+        try
+        {
+            File.Move(workingPath, destination, overwrite: false);
+        }
+        catch (IOException exception)
+        {
+            throw new IOException($"Não foi possível mover a gravação para {destination}."
+                + $" O arquivo foi mantido em {workingPath}.", exception);
+        }
+    }
+
+    private Process StartProcess(string[] arguments, bool redirectInput = false, bool redirectOutput = false)
+    {
+        var startInfo = new ProcessStartInfo(executable)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = redirectInput,
+            RedirectStandardOutput = redirectOutput,
+            RedirectStandardError = true
+        };
+
+        foreach (string argument in arguments)
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+
+        try
+        {
+            return Process.Start(startInfo)
+                ?? throw new InvalidOperationException("Não foi possível iniciar o processo do FFmpeg.");
+        }
+        catch (Win32Exception exception)
+        {
+            throw new InvalidOperationException(
+                "Não foi possível iniciar o FFmpeg. Verifique o PATH ou o caminho do executável.", exception);
+        }
+    }
+
+    private static async Task StopAsync(Process process, Task exit, string workingPath)
+    {
+        if (exit.IsCompleted)
+        {
+            await exit.ConfigureAwait(false);
+            return;
+        }
+
+        using var timeout = new CancellationTokenSource(StopTimeout);
+        try
+        {
+            try
+            {
+                await process.StandardInput.WriteLineAsync("q".AsMemory(), timeout.Token).ConfigureAwait(false);
+                await process.StandardInput.FlushAsync(timeout.Token).ConfigureAwait(false);
+            }
+            catch (IOException)
+            {
+                // FFmpeg may close its input pipe while exiting on its own.
+            }
+
+            await exit.WaitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException exception) when (timeout.IsCancellationRequested)
+        {
+            await KillAsync(process, exit).ConfigureAwait(false);
+            throw new TimeoutException(
+                $"O FFmpeg não encerrou em {StopTimeout.TotalSeconds:0} segundos e foi interrompido."
+                + (File.Exists(workingPath) ? $" O arquivo parcial está em {workingPath}." : string.Empty), exception);
+        }
+    }
+
+    private static async Task KillAsync(Process process, Task exit)
+    {
+        try
+        {
+            process.Kill(entireProcessTree: true);
+        }
+        catch (InvalidOperationException) when (process.HasExited)
+        {
+            // The process exited between the wait and the termination attempt.
+        }
+
+        await exit.ConfigureAwait(false);
+    }
+}
