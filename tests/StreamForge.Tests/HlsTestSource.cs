@@ -37,6 +37,7 @@ internal sealed class HlsTestSource : IAsyncDisposable
                  Path.Combine(source.media, "vod.m3u8")]);
 
             source.listener.Start();
+            source.liveTime.Start();
             source.server = source.ServeAsync();
             return source;
         }
@@ -70,16 +71,36 @@ internal sealed class HlsTestSource : IAsyncDisposable
 
     private async Task ServeAsync()
     {
-        while (!shutdown.IsCancellationRequested)
+        var requests = new List<Task>();
+        try
+        {
+            while (!shutdown.IsCancellationRequested)
+            {
+                TcpClient client = await listener.AcceptTcpClientAsync(shutdown.Token);
+                requests.RemoveAll(request => request.IsCompletedSuccessfully);
+                requests.Add(HandleClientAsync(client));
+            }
+        }
+        catch (OperationCanceledException) when (shutdown.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            await Task.WhenAll(requests);
+        }
+    }
+
+    private async Task HandleClientAsync(TcpClient client)
+    {
+        using (client)
         {
             try
             {
-                using TcpClient client = await listener.AcceptTcpClientAsync(shutdown.Token);
                 await RespondAsync(client.GetStream(), shutdown.Token);
             }
             catch (OperationCanceledException) when (shutdown.IsCancellationRequested)
             {
-                break;
+                // The fixture is shutting down.
             }
             catch (IOException)
             {
@@ -126,11 +147,6 @@ internal sealed class HlsTestSource : IAsyncDisposable
 
     private string CreateLivePlaylist(bool stalled)
     {
-        if (!liveTime.IsRunning)
-        {
-            liveTime.Start();
-        }
-
         int sequence = stalled ? 0 : (int)liveTime.Elapsed.TotalSeconds;
         var playlist = new StringBuilder("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n");
         playlist.Append($"#EXT-X-MEDIA-SEQUENCE:{sequence}\n");
