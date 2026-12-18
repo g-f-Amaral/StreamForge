@@ -97,11 +97,12 @@ public sealed class FFmpegRecorderIntegrationTests
         bool readyToStop = false;
         try
         {
-            while (!recording.IsCompleted && !source.PartialFiles().Any(HasWrittenData))
+            while (!recording.IsCompleted && !readiness.IsCancellationRequested && !source.PartialFiles().Any(HasWrittenData))
             {
-                await Task.Delay(50, readiness.Token);
+                await Task.Delay(50);
             }
 
+            Assert.False(readiness.IsCancellationRequested, $"FFmpeg did not write data. HTTP requests: {source.RequestSummary()}");
             Assert.False(recording.IsCompleted, "Expected the HLS recording to still be active.");
             if (OperatingSystem.IsLinux() || OperatingSystem.IsWindows())
             {

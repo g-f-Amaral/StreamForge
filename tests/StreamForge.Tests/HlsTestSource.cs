@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -13,7 +14,8 @@ internal sealed class HlsTestSource : IAsyncDisposable
     private readonly string output;
     private readonly TcpListener listener = new(IPAddress.Loopback, 0);
     private readonly CancellationTokenSource shutdown = new();
-    private readonly Stopwatch liveTime = new();
+    private readonly Lazy<Stopwatch> liveTime = new(Stopwatch.StartNew);
+    private readonly ConcurrentDictionary<string, int> requestCounts = new();
     private Task server = Task.CompletedTask;
 
     private HlsTestSource(DirectoryInfo directory)
@@ -37,7 +39,6 @@ internal sealed class HlsTestSource : IAsyncDisposable
                  Path.Combine(source.media, "vod.m3u8")]);
 
             source.listener.Start();
-            source.liveTime.Start();
             source.server = source.ServeAsync();
             return source;
         }
@@ -53,6 +54,8 @@ internal sealed class HlsTestSource : IAsyncDisposable
     public string Destination(string name) => Path.Combine(output, name);
 
     public IEnumerable<FileInfo> PartialFiles() => new DirectoryInfo(output).EnumerateFiles("*.partial.mkv");
+
+    public string RequestSummary() => string.Join(", ", requestCounts.Select(entry => $"{entry.Key}={entry.Value}"));
 
     public async ValueTask DisposeAsync()
     {
@@ -123,6 +126,7 @@ internal sealed class HlsTestSource : IAsyncDisposable
         }
 
         string name = request.Split(' ')[1].Split('?')[0].TrimStart('/');
+        requestCounts.AddOrUpdate(name, 1, static (_, count) => count + 1);
         byte[]? body;
         if (name is "live.m3u8" or "stalled.m3u8")
         {
@@ -147,7 +151,7 @@ internal sealed class HlsTestSource : IAsyncDisposable
 
     private string CreateLivePlaylist(bool stalled)
     {
-        int sequence = stalled ? 0 : (int)liveTime.Elapsed.TotalSeconds;
+        int sequence = stalled ? 0 : (int)liveTime.Value.Elapsed.TotalSeconds;
         var playlist = new StringBuilder("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n");
         playlist.Append($"#EXT-X-MEDIA-SEQUENCE:{sequence}\n");
         for (int segment = sequence; segment < sequence + 5; segment++)

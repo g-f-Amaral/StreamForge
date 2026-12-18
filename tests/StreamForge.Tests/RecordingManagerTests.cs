@@ -31,8 +31,8 @@ public sealed class RecordingManagerTests
         Recording first = manager.StartRecording(firstSource.Url("live.m3u8"), firstSource.Destination("first.mkv"));
         Recording second = manager.StartRecording(secondSource.Url("live.m3u8"), secondSource.Destination("second.mkv"));
         Assert.NotEqual(first.Id, second.Id);
-        await Task.WhenAll(WaitForProgressAsync(first, TimeSpan.Zero, deadline.Token),
-            WaitForProgressAsync(second, TimeSpan.Zero, deadline.Token));
+        await Task.WhenAll(WaitForProgressAsync(first, firstSource, TimeSpan.Zero, deadline.Token),
+            WaitForProgressAsync(second, secondSource, TimeSpan.Zero, deadline.Token));
         Assert.Equal(2, manager.GetActiveRecordings().Count);
 
         Recording failed = manager.StartRecording(secondSource.Url("missing.m3u8"), secondSource.Destination("failed.mkv"));
@@ -47,11 +47,11 @@ public sealed class RecordingManagerTests
         RecordingSnapshot stopped = await firstStop.WaitAsync(deadline.Token);
         Assert.Equal(RecordingStatus.Stopped, stopped.Status);
         Assert.Equal(stopped, first.GetSnapshot());
-        await WaitForProgressAsync(second, secondDuration, deadline.Token);
+        await WaitForProgressAsync(second, secondSource, secondDuration, deadline.Token);
         Assert.Same(second, Assert.Single(manager.GetActiveRecordings()));
 
         Recording third = manager.StartRecording(firstSource.Url("live.m3u8"), firstSource.Destination("third.mkv"));
-        await WaitForProgressAsync(third, TimeSpan.Zero, deadline.Token);
+        await WaitForProgressAsync(third, firstSource, TimeSpan.Zero, deadline.Token);
         Assert.Equal(2, manager.GetActiveRecordings().Count);
 
         Task shutdown = manager.DisposeAsync().AsTask();
@@ -83,9 +83,10 @@ public sealed class RecordingManagerTests
         Assert.Empty(manager.GetActiveRecordings());
     }
 
-    private static async Task WaitForProgressAsync(Recording recording, TimeSpan previous, CancellationToken deadline)
+    private static async Task WaitForProgressAsync(Recording recording, HlsTestSource source, TimeSpan previous,
+        CancellationToken deadline)
     {
-        while (true)
+        while (!deadline.IsCancellationRequested)
         {
             RecordingSnapshot snapshot = recording.GetSnapshot();
             if (snapshot.Status == RecordingStatus.Recording && snapshot.MediaDuration > previous)
@@ -94,7 +95,9 @@ public sealed class RecordingManagerTests
             }
 
             Assert.False(recording.Completion.IsCompleted, snapshot.ErrorMessage ?? $"Recording ended in {snapshot.Status}.");
-            await Task.Delay(50, deadline);
+            await Task.Delay(50);
         }
+
+        Assert.Fail($"No recording progress after {previous}. State: {recording.GetSnapshot()}. HTTP requests: {source.RequestSummary()}");
     }
 }
