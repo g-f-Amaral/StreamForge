@@ -90,14 +90,16 @@ public sealed class FFmpegRecorderIntegrationTests
     private async Task StopActiveRecordingAsync(HlsTestSource source, string playlist, string destination,
         Func<Task>? beforeStop = null)
     {
-        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var stop = new CancellationTokenSource();
+        using var readiness = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         Task recording = recorder.RecordAsync(source.Url(playlist), destination, stop.Token);
         Process? child = null;
+        bool readyToStop = false;
         try
         {
-            while (!recording.IsCompleted && !source.PartialFiles().Any(file => file.Length > 0))
+            while (!recording.IsCompleted && !source.PartialFiles().Any(HasWrittenData))
             {
-                await Task.Delay(50, stop.Token);
+                await Task.Delay(50, readiness.Token);
             }
 
             Assert.False(recording.IsCompleted, "Expected the HLS recording to still be active.");
@@ -110,6 +112,8 @@ public sealed class FFmpegRecorderIntegrationTests
             {
                 await beforeStop();
             }
+
+            readyToStop = true;
         }
         finally
         {
@@ -118,7 +122,16 @@ public sealed class FFmpegRecorderIntegrationTests
                 await stop.CancelAsync();
                 try
                 {
-                    await recording.WaitAsync(TimeSpan.FromSeconds(25));
+                    Task completion = recording.WaitAsync(TimeSpan.FromSeconds(25));
+                    if (readyToStop)
+                    {
+                        await completion;
+                    }
+                    else
+                    {
+                        // Preserve the readiness failure if cleanup also throws.
+                        await completion.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    }
                 }
                 finally
                 {
@@ -128,6 +141,21 @@ public sealed class FFmpegRecorderIntegrationTests
                     }
                 }
             }
+        }
+    }
+
+    private static bool HasWrittenData(FileInfo file)
+    {
+        try
+        {
+            // Directory entries on Windows can report a stale length while FFmpeg holds the file open.
+            using var stream = File.Open(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return stream.Length > 0;
+        }
+        catch (FileNotFoundException)
+        {
+            // FFmpeg can finish and the recorder move the file after enumeration.
+            return false;
         }
     }
 
