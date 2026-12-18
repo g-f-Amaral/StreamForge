@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using StreamForge.Core;
 using Xunit;
 
@@ -100,9 +101,9 @@ public sealed class FFmpegRecorderIntegrationTests
             }
 
             Assert.False(recording.IsCompleted, "Expected the HLS recording to still be active.");
-            if (OperatingSystem.IsLinux())
+            if (OperatingSystem.IsLinux() || OperatingSystem.IsWindows())
             {
-                child = GetRecordingProcess();
+                child = await GetRecordingProcessAsync();
             }
 
             if (beforeStop is not null)
@@ -130,8 +131,18 @@ public sealed class FFmpegRecorderIntegrationTests
         }
     }
 
-    private static Process GetRecordingProcess()
+    private static async Task<Process> GetRecordingProcessAsync()
     {
+        if (OperatingSystem.IsWindows())
+        {
+            string command = "Get-CimInstance -ClassName Win32_Process "
+                + $"-Filter \"ParentProcessId = {Environment.ProcessId} AND Name = 'ffmpeg.exe'\" "
+                + "| Select-Object -ExpandProperty ProcessId";
+            string output = await RunToolAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command]);
+            string pid = Assert.Single(output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+            return Process.GetProcessById(int.Parse(pid, CultureInfo.InvariantCulture));
+        }
+
         // Parent IDs in /proc distinguish this recording from unrelated FFmpeg processes.
         int? childId = null;
         string parent = $"PPid:\t{Environment.ProcessId}";

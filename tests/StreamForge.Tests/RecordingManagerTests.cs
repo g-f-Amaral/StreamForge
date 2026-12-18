@@ -50,15 +50,21 @@ public sealed class RecordingManagerTests
         await WaitForProgressAsync(second, secondDuration, deadline.Token);
         Assert.Same(second, Assert.Single(manager.GetActiveRecordings()));
 
+        Recording third = manager.StartRecording(firstSource.Url("live.m3u8"), firstSource.Destination("third.mkv"));
+        await WaitForProgressAsync(third, TimeSpan.Zero, deadline.Token);
+        Assert.Equal(2, manager.GetActiveRecordings().Count);
+
         Task shutdown = manager.DisposeAsync().AsTask();
         Assert.Same(shutdown, manager.DisposeAsync().AsTask());
         await shutdown.WaitAsync(deadline.Token);
 
         Assert.Equal(RecordingStatus.Stopped, (await second.Completion).Status);
+        Assert.Equal(RecordingStatus.Stopped, (await third.Completion).Status);
         Assert.Empty(manager.GetActiveRecordings());
         Assert.Throws<ObjectDisposedException>(() => manager.StartRecording(firstSource.Url("live.m3u8"), "unused.mkv"));
         await FFmpegRecorderIntegrationTests.AssertPlayableAsync(first.OutputPath);
         await FFmpegRecorderIntegrationTests.AssertPlayableAsync(second.OutputPath);
+        await FFmpegRecorderIntegrationTests.AssertPlayableAsync(third.OutputPath);
     }
 
     [FFmpegIntegrationFact]
