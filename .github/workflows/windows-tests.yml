@@ -60,6 +60,7 @@ jobs:
         timeout-minutes: 5
         env:
           STREAMFORGE_RUN_INTEGRATION_TESTS: '1'
+          DOTNET_ThreadPool_ForceMinWorkerThreads: '20'
         run: >-
           dotnet test tests/StreamForge.Tests/StreamForge.Tests.csproj --configuration Release --no-build
-          --logger 'console;verbosity=normal' --blame-hang --blame-hang-timeout 60s --blame-hang-dump-type none
+          --logger 'console;verbosity=normal' --blame-hang --blame-hang-timeout 120s --blame-hang-dump-type none

@@ -36,7 +36,15 @@ public sealed class RecordingManagerTests
         Assert.Equal(2, manager.GetActiveRecordings().Count);
 
         Recording failed = manager.StartRecording(secondSource.Url("missing.m3u8"), secondSource.Destination("failed.mkv"));
-        RecordingSnapshot failure = await failed.Completion.WaitAsync(deadline.Token);
+        RecordingSnapshot failure;
+        try
+        {
+            failure = await failed.Completion.WaitAsync(deadline.Token);
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            throw new TimeoutException($"The missing stream did not exit. State: {failed.GetSnapshot()}. HTTP requests: {secondSource.RequestSummary()}");
+        }
         Assert.Equal(RecordingStatus.Failed, failure.Status);
         Assert.Contains("HTTP 404", failure.ErrorMessage);
         Assert.Equal(RecordingStatus.Recording, first.GetSnapshot().Status);
