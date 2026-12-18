@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 
 namespace StreamForge.Core;
 
@@ -70,7 +71,11 @@ public sealed class FFmpegRecorder
     /// Records an HLS source until it ends or the stop token requests a graceful stop.
     /// A successful stop saves the recording at the requested path.
     /// </summary>
-    public async Task RecordAsync(string sourceUrl, string outputPath, CancellationToken stopToken = default)
+    public Task RecordAsync(string sourceUrl, string outputPath, CancellationToken stopToken = default) =>
+        RecordAsync(sourceUrl, outputPath, null, stopToken);
+
+    internal async Task RecordAsync(string sourceUrl, string outputPath, Action<TimeSpan>? reportProgress,
+        CancellationToken stopToken)
     {
         if (!Uri.TryCreate(sourceUrl, UriKind.Absolute, out Uri? source)
             || (source.Scheme != Uri.UriSchemeHttp && source.Scheme != Uri.UriSchemeHttps))
@@ -101,13 +106,16 @@ public sealed class FFmpegRecorder
         using var process = StartProcess(
             [
                 "-hide_banner", "-loglevel", "error", "-nostats", "-n", "-stdin",
+                "-progress", "pipe:1", "-stats_period", "0.5",
                 "-protocol_whitelist", "http,https,tcp,tls,crypto", "-f", "hls", "-i", sourceUrl,
                 "-c", "copy", "-abort_on", "empty_output", "-f", "matroska", workingPath
             ],
-            redirectInput: true);
+            redirectInput: true,
+            redirectOutput: true);
 
         using var drainCancellation = new CancellationTokenSource();
         Task<string?> diagnostic = ReadDiagnosticAsync(process.StandardError, drainCancellation.Token);
+        Task progress = ReadProgressAsync(process.StandardOutput, reportProgress, drainCancellation.Token);
         Task exit = process.WaitForExitAsync();
         string? detail;
         try
@@ -120,12 +128,13 @@ public sealed class FFmpegRecorder
         }
         finally
         {
-            // A failed termination must not leave us waiting on an open stderr pipe.
+            // A failed termination must not leave us waiting on the open pipes.
             if (!exit.IsCompletedSuccessfully)
             {
                 drainCancellation.Cancel();
             }
 
+            await Task.WhenAll(diagnostic, progress).ConfigureAwait(false);
             detail = await diagnostic.ConfigureAwait(false);
         }
 
@@ -145,6 +154,30 @@ public sealed class FFmpegRecorder
         {
             throw new IOException($"Não foi possível mover a gravação para {destination}."
                 + $" O arquivo foi mantido em {workingPath}.", exception);
+        }
+    }
+
+    private static async Task ReadProgressAsync(StreamReader output, Action<TimeSpan>? reportProgress,
+        CancellationToken cancellationToken)
+    {
+        const string timestampKey = "out_time_us=";
+        const long ticksPerMicrosecond = 10;
+        try
+        {
+            while (await output.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
+            {
+                if (reportProgress is not null && line.StartsWith(timestampKey, StringComparison.Ordinal)
+                    && long.TryParse(line.AsSpan(timestampKey.Length), NumberStyles.Integer,
+                        CultureInfo.InvariantCulture, out long microseconds)
+                    && microseconds >= 0 && microseconds <= long.MaxValue / ticksPerMicrosecond)
+                {
+                    reportProgress(TimeSpan.FromTicks(microseconds * ticksPerMicrosecond));
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The original process error is reported by the caller.
         }
     }
 

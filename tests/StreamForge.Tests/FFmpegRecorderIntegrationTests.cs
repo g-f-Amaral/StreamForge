@@ -5,6 +5,7 @@ using Xunit;
 
 namespace StreamForge.Tests;
 
+[Collection("FFmpeg processes")]
 public sealed class FFmpegRecorderIntegrationTests
 {
     private readonly FFmpegRecorder recorder = new();
@@ -161,7 +162,7 @@ public sealed class FFmpegRecorderIntegrationTests
         return Process.GetProcessById(childId.Value);
     }
 
-    private static async Task AssertPlayableAsync(string path)
+    internal static async Task AssertPlayableAsync(string path)
     {
         Assert.True(new FileInfo(path).Length > 0);
         await RunToolAsync("ffmpeg", ["-v", "error", "-xerror", "-i", path, "-f", "null", "-"]);
