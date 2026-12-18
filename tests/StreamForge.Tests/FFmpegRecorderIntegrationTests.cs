@@ -42,6 +42,37 @@ public sealed class FFmpegRecorderIntegrationTests
     }
 
     [FFmpegIntegrationFact]
+    public async Task RepeatedStopsFinalizeFilesAndLeaveNoRecordingProcess()
+    {
+        await using var manager = new RecordingManager(recorder);
+        for (int cycle = 0; cycle < 3; cycle++)
+        {
+            await using var source = await HlsTestSource.StartAsync();
+            string destination = source.Destination("cycle.mkv");
+            Recording recording = manager.StartRecording(source.Url("live.m3u8"), destination);
+            using var readiness = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            while (!recording.Completion.IsCompleted && recording.GetSnapshot().MediaDuration == TimeSpan.Zero)
+            {
+                await Task.Delay(50, readiness.Token);
+            }
+
+            Assert.Equal(RecordingStatus.Recording, recording.GetSnapshot().Status);
+            using Process? child = OperatingSystem.IsLinux() || OperatingSystem.IsWindows()
+                ? await GetRecordingProcessAsync() : null;
+            RecordingSnapshot result = await recording.StopAsync().WaitAsync(TimeSpan.FromSeconds(25));
+
+            Assert.Equal(RecordingStatus.Stopped, result.Status);
+            Assert.Empty(manager.GetActiveRecordings());
+            if (child is not null)
+            {
+                Assert.True(child.HasExited, $"FFmpeg process {child.Id} survived cycle {cycle + 1}.");
+            }
+            await AssertPlayableAsync(destination);
+            Assert.Empty(source.PartialFiles());
+        }
+    }
+
+    [FFmpegIntegrationFact]
     public async Task TimesOutWhenLiveSourceStopsAdvancingAndKeepsPartialFile()
     {
         await using var source = await HlsTestSource.StartAsync();
