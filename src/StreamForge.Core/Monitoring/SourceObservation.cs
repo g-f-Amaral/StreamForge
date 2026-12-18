@@ -9,10 +9,14 @@ public enum SourceStatus
     Restricted
 }
 
-public sealed record SourceQuality(int? Width, int? Height, long Bandwidth);
+public sealed record SourceQuality(int? Width, int? Height, long Bandwidth)
+{
+    public string? Label { get; init; }
+}
 
 public sealed record SourceObservation(SourceStatus Status, string? Detail = null)
 {
+    public string? BroadcastId { get; init; }
     public IReadOnlyList<SourceQuality> Qualities { get; init; } = [];
     public Uri? RecordingUrl { get; init; }
     public TimeSpan? RetryAfter { get; init; }
