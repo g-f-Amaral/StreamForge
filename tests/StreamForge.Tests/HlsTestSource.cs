@@ -16,6 +16,7 @@ internal sealed class HlsTestSource : IAsyncDisposable
     private readonly CancellationTokenSource shutdown = new();
     private readonly Lazy<Stopwatch> liveTime = new(Stopwatch.StartNew);
     private readonly ConcurrentDictionary<string, int> requestCounts = new();
+    private readonly ConcurrentDictionary<string, FixtureResponse> responses = new();
     private Task server = Task.CompletedTask;
 
     private HlsTestSource(DirectoryInfo directory)
@@ -25,18 +26,21 @@ internal sealed class HlsTestSource : IAsyncDisposable
         output = Directory.CreateDirectory(Path.Combine(directory.FullName, "output")).FullName;
     }
 
-    public static async Task<HlsTestSource> StartAsync()
+    public static async Task<HlsTestSource> StartAsync(bool generateMedia = true)
     {
         var source = new HlsTestSource(Directory.CreateTempSubdirectory("streamforge-hls-"));
         try
         {
-            await FFmpegRecorderIntegrationTests.RunToolAsync("ffmpeg",
-                ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=480x270:rate=12",
-                 "-f", "lavfi", "-i", "sine=frequency=440", "-t", SegmentCount.ToString(),
-                 "-c:v", "mpeg2video", "-b:v", "2M", "-g", "12", "-c:a", "aac",
-                 "-f", "hls", "-hls_time", "1", "-hls_list_size", "0",
-                 "-hls_segment_filename", Path.Combine(source.media, "segment%d.ts"),
-                 Path.Combine(source.media, "vod.m3u8")]);
+            if (generateMedia)
+            {
+                await FFmpegRecorderIntegrationTests.RunToolAsync("ffmpeg",
+                    ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=480x270:rate=12",
+                     "-f", "lavfi", "-i", "sine=frequency=440", "-t", SegmentCount.ToString(),
+                     "-c:v", "mpeg2video", "-b:v", "2M", "-g", "12", "-c:a", "aac",
+                     "-f", "hls", "-hls_time", "1", "-hls_list_size", "0",
+                     "-hls_segment_filename", Path.Combine(source.media, "segment%d.ts"),
+                     Path.Combine(source.media, "vod.m3u8")]);
+            }
 
             source.listener.Start();
             source.server = source.ServeAsync();
@@ -56,6 +60,9 @@ internal sealed class HlsTestSource : IAsyncDisposable
     public IEnumerable<FileInfo> PartialFiles() => new DirectoryInfo(output).EnumerateFiles("*.partial.mkv");
 
     public string RequestSummary() => string.Join(", ", requestCounts.Select(entry => $"{entry.Key}={entry.Value}"));
+
+    public void SetResponse(string name, string body, string status = "200 OK", int? retryAfter = null) =>
+        responses[name] = new FixtureResponse(status, Encoding.UTF8.GetBytes(body), retryAfter);
 
     public async ValueTask DisposeAsync()
     {
@@ -128,7 +135,12 @@ internal sealed class HlsTestSource : IAsyncDisposable
         string name = request.Split(' ')[1].Split('?')[0].TrimStart('/');
         requestCounts.AddOrUpdate(name, 1, static (_, count) => count + 1);
         byte[]? body;
-        if (name is "live.m3u8" or "stalled.m3u8")
+        responses.TryGetValue(name, out FixtureResponse? response);
+        if (response is not null)
+        {
+            body = response.Body;
+        }
+        else if (name is "live.m3u8" or "stalled.m3u8")
         {
             body = Encoding.ASCII.GetBytes(CreateLivePlaylist(stalled: name == "stalled.m3u8"));
         }
@@ -138,11 +150,12 @@ internal sealed class HlsTestSource : IAsyncDisposable
             body = File.Exists(path) ? await File.ReadAllBytesAsync(path, cancellationToken) : null;
         }
 
-        string status = body is null ? "404 Not Found" : "200 OK";
+        string status = response?.Status ?? (body is null ? "404 Not Found" : "200 OK");
         string contentType = name.EndsWith(".m3u8", StringComparison.Ordinal)
             ? "application/vnd.apple.mpegurl" : "video/mp2t";
+        string retryAfter = response?.RetryAfter is { } seconds ? $"Retry-After: {seconds}\r\n" : string.Empty;
         await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {status}\r\nConnection: close\r\n"
-            + $"Content-Length: {body?.Length ?? 0}\r\nContent-Type: {contentType}\r\n\r\n"), cancellationToken);
+            + $"Content-Length: {body?.Length ?? 0}\r\nContent-Type: {contentType}\r\n{retryAfter}\r\n"), cancellationToken);
         if (body is not null)
         {
             await stream.WriteAsync(body, cancellationToken);
@@ -167,4 +180,6 @@ internal sealed class HlsTestSource : IAsyncDisposable
 
         return playlist.ToString();
     }
+
+    private sealed record FixtureResponse(string Status, byte[] Body, int? RetryAfter);
 }
