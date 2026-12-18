@@ -125,7 +125,8 @@ public sealed class StreamlinkSourceProvider : ISourceProvider
                 return new SourceObservation(SourceStatus.Restricted, "A variante exige cabeçalhos que este provedor não encaminha.");
             }
 
-            if (!TryReadMediaUrl(best, out Uri? media) || (login is not null && media!.Scheme != Uri.UriSchemeHttps))
+            if (!TryReadMediaUrl(best, preferMaster: login is null, out Uri? media)
+                || (login is not null && media!.Scheme != Uri.UriSchemeHttps))
             {
                 return new SourceObservation(SourceStatus.Unknown, "O Streamlink não forneceu um manifesto HTTP(S) compatível.");
             }
@@ -198,9 +199,10 @@ public sealed class StreamlinkSourceProvider : ISourceProvider
 
     private static bool IsPublicHttpUrl(Uri url) => url.IsAbsoluteUri && (url.Scheme is "http" or "https") && url.UserInfo.Length == 0;
 
-    private static bool TryReadMediaUrl(JsonElement stream, out Uri? media)
+    private static bool TryReadMediaUrl(JsonElement stream, bool preferMaster, out Uri? media)
     {
-        string? address = ReadString(stream, "master") ?? ReadString(stream, "url");
+        // The Twitch plugin filters restricted variants. Do not re-select from its unfiltered master playlist.
+        string? address = (preferMaster ? ReadString(stream, "master") : null) ?? ReadString(stream, "url");
         return Uri.TryCreate(address, UriKind.Absolute, out media) && IsPublicHttpUrl(media);
     }
 
@@ -234,7 +236,8 @@ public sealed class StreamlinkSourceProvider : ISourceProvider
     private static bool IsRestricted(string value) => new[]
     {
         "401 Unauthorized", "403 Forbidden", "451 Unavailable", "401 Client Error", "403 Client Error", "451 Client Error",
-        "HTTP 401", "HTTP 403", "HTTP 451", "401 status", "403 status", "authentication required", "login required", "subscription required"
+        "HTTP 401", "HTTP 403", "HTTP 451", "401 status", "403 status", "authentication required", "login required",
+        "subscription required", "No client-integrity token acquired", "webbrowser API has been disabled"
     }.Any(fragment => value.Contains(fragment, StringComparison.OrdinalIgnoreCase));
 
     private static SourceObservation Restricted() => new(SourceStatus.Restricted, "O Streamlink identificou uma restrição de acesso.");

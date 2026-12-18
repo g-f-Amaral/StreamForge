@@ -53,6 +53,29 @@ public sealed class StreamlinkSourceProviderTests
         Assert.Null(denied.BroadcastId);
     }
 
+    [Fact]
+    public async Task KeepsTheTwitchVariantSelectedByStreamlinkInsteadOfReopeningItsMaster()
+    {
+        using var tool = new ToolFixture();
+        const string variant = "https://media.example.invalid/selected.m3u8";
+        tool.WriteStreams("twitch", variant, master: "https://media.example.invalid/unfiltered.m3u8");
+        int checks = 0;
+        using var client = new HttpClient(new ManifestHandler(uri =>
+        {
+            Assert.Equal(variant, uri.AbsoluteUri);
+            return HlsSourceProviderTests.Media(++checks);
+        }));
+        StreamlinkSourceProvider provider = tool.CreateProvider(hls: new HlsSourceProvider(client));
+        var channel = new Uri("https://www.twitch.tv/example");
+
+        SourceObservation first = await provider.CheckAsync(channel, null, default);
+        SourceObservation live = await provider.CheckAsync(channel, first, default);
+
+        Assert.Equal(SourceStatus.Online, live.Status);
+        Assert.Equal(new Uri(variant), live.RecordingUrl);
+        Assert.Equal(2, checks);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -126,7 +149,7 @@ public sealed class StreamlinkSourceProviderTests
         public int? LookupPid => File.Exists(PathInFixture("pid")) && int.TryParse(File.ReadAllText(PathInFixture("pid")), out int pid)
             ? pid : null;
 
-        public StreamlinkSourceProvider CreateProvider(TimeSpan? timeout = null)
+        public StreamlinkSourceProvider CreateProvider(TimeSpan? timeout = null, HlsSourceProvider? hls = null)
         {
             if (OperatingSystem.IsWindows())
             {
@@ -150,7 +173,7 @@ public sealed class StreamlinkSourceProviderTests
                     """);
                 string powershell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
                 return new StreamlinkSourceProvider(powershell, ["-NoProfile", "-NonInteractive", "-File", script, directory.FullName],
-                    timeout, new HlsSourceProvider());
+                    timeout, hls ?? new HlsSourceProvider());
             }
 
             string shell = PathInFixture("tool.sh");
@@ -169,12 +192,12 @@ public sealed class StreamlinkSourceProviderTests
                 if test -f "$root/error"; then cat "$root/error" >&2; exit 1; fi
                 cat "$root/output.json"
                 """);
-            return new StreamlinkSourceProvider("/bin/sh", [shell, directory.FullName], timeout, new HlsSourceProvider());
+            return new StreamlinkSourceProvider("/bin/sh", [shell, directory.FullName], timeout, hls ?? new HlsSourceProvider());
         }
 
-        public void WriteStreams(string plugin, string url, object? headers = null)
+        public void WriteStreams(string plugin, string url, object? headers = null, string? master = null)
         {
-            var stream = new { type = "hls", url, headers = headers ?? new { } };
+            var stream = new { type = "hls", url, master, headers = headers ?? new { } };
             File.WriteAllText(PathInFixture("output.json"), JsonSerializer.Serialize(new
             {
                 plugin,
@@ -189,6 +212,16 @@ public sealed class StreamlinkSourceProviderTests
         public void Dispose() => directory.Delete(recursive: true);
 
         private string PathInFixture(string name) => Path.Combine(directory.FullName, name);
+    }
+
+    private sealed class ManifestHandler(Func<Uri, string> manifest) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                RequestMessage = request,
+                Content = new StringContent(manifest(request.RequestUri!))
+            });
     }
 }
 
