@@ -7,6 +7,19 @@ public sealed class FFmpegRecorder
 {
     private static readonly TimeSpan VersionTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(15);
+    private static readonly (string Fragment, string Message)[] KnownErrors =
+    [
+        ("401 Unauthorized", "A fonte exige autenticação (HTTP 401)."),
+        ("403 Forbidden", "A fonte recusou o acesso (HTTP 403)."),
+        ("404 Not Found", "A fonte ou um segmento HLS não foi encontrado (HTTP 404)."),
+        ("Connection refused", "A conexão com a fonte foi recusada."),
+        ("Connection timed out", "A conexão com a fonte excedeu o tempo limite."),
+        ("Failed to resolve hostname", "Não foi possível resolver o servidor da fonte."),
+        ("No space left on device", "O destino ficou sem espaço disponível."),
+        ("Permission denied", "O FFmpeg encontrou um erro de permissão."),
+        ("Invalid data found when processing input", "O FFmpeg encontrou dados de mídia inválidos."),
+        ("Could not write header", "O FFmpeg não conseguiu escrever o cabeçalho MKV.")
+    ];
 
     private readonly string executable;
 
@@ -93,9 +106,10 @@ public sealed class FFmpegRecorder
             ],
             redirectInput: true);
 
-        // FFmpeg diagnostics can include the source URL and its credentials.
-        Task drainErrors = process.StandardError.BaseStream.CopyToAsync(Stream.Null);
+        using var drainCancellation = new CancellationTokenSource();
+        Task<string?> diagnostic = ReadDiagnosticAsync(process.StandardError, drainCancellation.Token);
         Task exit = process.WaitForExitAsync();
+        string? detail;
         try
         {
             await exit.WaitAsync(stopToken).ConfigureAwait(false);
@@ -106,13 +120,20 @@ public sealed class FFmpegRecorder
         }
         finally
         {
-            await drainErrors.ConfigureAwait(false);
+            // A failed termination must not leave us waiting on an open stderr pipe.
+            if (!exit.IsCompletedSuccessfully)
+            {
+                drainCancellation.Cancel();
+            }
+
+            detail = await diagnostic.ConfigureAwait(false);
         }
 
         var recording = new FileInfo(workingPath);
         if (process.ExitCode != 0 || !recording.Exists || recording.Length == 0)
         {
             throw new IOException($"O FFmpeg não concluiu a gravação (código {process.ExitCode})."
+                + (detail is not null ? $" {detail}" : string.Empty)
                 + (recording.Exists ? $" O arquivo parcial está em {workingPath}." : string.Empty));
         }
 
@@ -120,11 +141,50 @@ public sealed class FFmpegRecorder
         {
             File.Move(workingPath, destination, overwrite: false);
         }
-        catch (IOException exception)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             throw new IOException($"Não foi possível mover a gravação para {destination}."
                 + $" O arquivo foi mantido em {workingPath}.", exception);
         }
+    }
+
+    private static async Task<string?> ReadDiagnosticAsync(StreamReader errors, CancellationToken cancellationToken)
+    {
+        // FFmpeg can include URLs and credentials in stderr. Only fixed messages leave this method.
+        const int overlap = 64;
+        var buffer = new char[4096];
+        int retained = 0;
+        string? diagnostic = null;
+        try
+        {
+            int read;
+            while ((read = await errors.ReadAsync(buffer.AsMemory(retained), cancellationToken).ConfigureAwait(false)) > 0)
+            {
+                if (diagnostic is not null)
+                {
+                    continue;
+                }
+
+                ReadOnlySpan<char> text = buffer.AsSpan(0, retained + read);
+                foreach (var (fragment, message) in KnownErrors)
+                {
+                    if (text.Contains(fragment, StringComparison.OrdinalIgnoreCase))
+                    {
+                        diagnostic = message;
+                        break;
+                    }
+                }
+
+                retained = Math.Min(text.Length, overlap);
+                text[^retained..].CopyTo(buffer);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The original process error is reported by the caller.
+        }
+
+        return diagnostic;
     }
 
     private Process StartProcess(string[] arguments, bool redirectInput = false, bool redirectOutput = false)
@@ -180,24 +240,32 @@ public sealed class FFmpegRecorder
         }
         catch (OperationCanceledException exception) when (timeout.IsCancellationRequested)
         {
-            await KillAsync(process, exit).ConfigureAwait(false);
-            throw new TimeoutException(
-                $"O FFmpeg não encerrou em {StopTimeout.TotalSeconds:0} segundos e foi interrompido."
-                + (File.Exists(workingPath) ? $" O arquivo parcial está em {workingPath}." : string.Empty), exception);
+            if (await KillAsync(process, exit).ConfigureAwait(false))
+            {
+                throw new TimeoutException(
+                    $"O FFmpeg não encerrou em {StopTimeout.TotalSeconds:0} segundos e foi interrompido."
+                    + (File.Exists(workingPath) ? $" O arquivo parcial está em {workingPath}." : string.Empty), exception);
+            }
         }
     }
 
-    private static async Task KillAsync(Process process, Task exit)
+    private static async Task<bool> KillAsync(Process process, Task exit)
     {
-        try
+        bool killed = false;
+        if (!process.HasExited)
         {
-            process.Kill(entireProcessTree: true);
-        }
-        catch (InvalidOperationException) when (process.HasExited)
-        {
-            // The process exited between the wait and the termination attempt.
+            try
+            {
+                process.Kill(entireProcessTree: true);
+                killed = true;
+            }
+            catch (InvalidOperationException) when (process.HasExited)
+            {
+                // The process exited between the wait and the termination attempt.
+            }
         }
 
         await exit.ConfigureAwait(false);
+        return killed;
     }
 }

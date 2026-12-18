@@ -1,0 +1,230 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using StreamForge.Core;
+using Xunit;
+
+namespace StreamForge.Tests;
+
+public sealed class FFmpegRecorderIntegrationTests
+{
+    private readonly FFmpegRecorder recorder = new();
+
+    [FFmpegIntegrationFact]
+    public async Task RecordsPlayableMkvAndPreservesSourceStreams()
+    {
+        await using var source = await HlsTestSource.StartAsync();
+        string destination = source.Destination("complete.mkv");
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        Assert.StartsWith("ffmpeg version ", await recorder.GetVersionAsync(stop.Token));
+        await recorder.RecordAsync(source.Url("vod.m3u8"), destination, stop.Token);
+
+        await AssertPlayableAsync(destination);
+        string[] hashArguments = ["-map", "0:v:0", "-map", "0:a:0", "-f", "streamhash", "-"];
+        string inputHash = await RunToolAsync("ffmpeg", ["-v", "error", "-i", source.Url("vod.m3u8"), .. hashArguments]);
+        string outputHash = await RunToolAsync("ffmpeg", ["-v", "error", "-i", destination, .. hashArguments]);
+        Assert.Equal(inputHash, outputHash);
+        Assert.Empty(source.PartialFiles());
+    }
+
+    [FFmpegIntegrationFact]
+    public async Task StopsLiveRecordingAndFinalizesMkv()
+    {
+        await using var source = await HlsTestSource.StartAsync();
+        string destination = source.Destination("stopped.mkv");
+
+        await StopActiveRecordingAsync(source, "live.m3u8", destination);
+
+        await AssertPlayableAsync(destination);
+        Assert.Empty(source.PartialFiles());
+    }
+
+    [FFmpegIntegrationFact]
+    public async Task TimesOutWhenLiveSourceStopsAdvancingAndKeepsPartialFile()
+    {
+        await using var source = await HlsTestSource.StartAsync();
+        string destination = source.Destination("stalled.mkv");
+
+        var error = await Assert.ThrowsAsync<TimeoutException>(
+            () => StopActiveRecordingAsync(source, "stalled.m3u8", destination));
+
+        FileInfo partial = Assert.Single(source.PartialFiles());
+        Assert.True(partial.Length > 0);
+        Assert.Contains(partial.FullName, error.Message);
+        Assert.False(File.Exists(destination));
+    }
+
+    [FFmpegIntegrationFact]
+    public async Task PreservesBothFilesWhenDestinationAppearsDuringRecording()
+    {
+        await using var source = await HlsTestSource.StartAsync();
+        string destination = source.Destination("conflict.mkv");
+
+        var error = await Assert.ThrowsAsync<IOException>(() => StopActiveRecordingAsync(
+            source, "live.m3u8", destination, () => File.WriteAllTextAsync(destination, "existing recording")));
+
+        FileInfo partial = Assert.Single(source.PartialFiles());
+        Assert.Equal("existing recording", await File.ReadAllTextAsync(destination));
+        Assert.Contains(partial.FullName, error.Message);
+        await AssertPlayableAsync(partial.FullName);
+    }
+
+    [FFmpegIntegrationFact]
+    public async Task ReportsSafeHttpDiagnosticWithoutSourceCredentials()
+    {
+        await using var source = await HlsTestSource.StartAsync();
+        string destination = source.Destination("missing.mkv");
+        string url = source.Url("missing.m3u8?token=private-source-token");
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var error = await Assert.ThrowsAsync<IOException>(() => recorder.RecordAsync(url, destination, stop.Token));
+
+        Assert.Contains("HTTP 404", error.Message);
+        Assert.DoesNotContain("private-source-token", error.ToString());
+        Assert.DoesNotContain(source.Url(""), error.ToString());
+        Assert.False(File.Exists(destination));
+    }
+
+    private async Task StopActiveRecordingAsync(HlsTestSource source, string playlist, string destination,
+        Func<Task>? beforeStop = null)
+    {
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        Task recording = recorder.RecordAsync(source.Url(playlist), destination, stop.Token);
+        Process? child = null;
+        try
+        {
+            while (!recording.IsCompleted && !source.PartialFiles().Any(file => file.Length > 0))
+            {
+                await Task.Delay(50, stop.Token);
+            }
+
+            Assert.False(recording.IsCompleted, "Expected the HLS recording to still be active.");
+            if (OperatingSystem.IsLinux())
+            {
+                child = GetRecordingProcess();
+            }
+
+            if (beforeStop is not null)
+            {
+                await beforeStop();
+            }
+        }
+        finally
+        {
+            using (child)
+            {
+                await stop.CancelAsync();
+                try
+                {
+                    await recording.WaitAsync(TimeSpan.FromSeconds(25));
+                }
+                finally
+                {
+                    if (child is not null)
+                    {
+                        Assert.True(child.HasExited, $"FFmpeg process {child.Id} survived after RecordAsync returned.");
+                    }
+                }
+            }
+        }
+    }
+
+    private static Process GetRecordingProcess()
+    {
+        // Parent IDs in /proc distinguish this recording from unrelated FFmpeg processes.
+        int? childId = null;
+        string parent = $"PPid:\t{Environment.ProcessId}";
+        foreach (Process candidate in Process.GetProcessesByName("ffmpeg"))
+        {
+            using (candidate)
+            {
+                try
+                {
+                    if (File.ReadLines($"/proc/{candidate.Id}/status").Contains(parent))
+                    {
+                        Assert.Null(childId);
+                        childId = candidate.Id;
+                    }
+                }
+                catch (FileNotFoundException)
+                {
+                    // An unrelated process can exit during enumeration.
+                }
+                catch (DirectoryNotFoundException)
+                {
+                    // Its PID directory may already be gone.
+                }
+            }
+        }
+
+        Assert.NotNull(childId);
+        return Process.GetProcessById(childId.Value);
+    }
+
+    private static async Task AssertPlayableAsync(string path)
+    {
+        Assert.True(new FileInfo(path).Length > 0);
+        await RunToolAsync("ffmpeg", ["-v", "error", "-xerror", "-i", path, "-f", "null", "-"]);
+        try
+        {
+            string probe = await RunToolAsync("ffprobe", ["-v", "error", "-show_entries",
+                "format=format_name:stream=codec_name", "-of", "default=noprint_wrappers=1", path]);
+            Assert.Contains("format_name=matroska", probe);
+            Assert.Contains("codec_name=mpeg2video", probe);
+            Assert.Contains("codec_name=aac", probe);
+        }
+        catch (Win32Exception exception) when (exception.NativeErrorCode is 2 or 3)
+        {
+            // The decoding check above also works with FFmpeg installations without FFprobe.
+        }
+    }
+
+    internal static async Task<string> RunToolAsync(string executable, string[] arguments)
+    {
+        var start = new ProcessStartInfo(executable)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        foreach (string argument in arguments)
+        {
+            start.ArgumentList.Add(argument);
+        }
+
+        using Process process = Process.Start(start) ?? throw new InvalidOperationException($"Cannot run {executable}.");
+        Task<string> output = process.StandardOutput.ReadToEndAsync();
+        Task<string> errors = process.StandardError.ReadToEndAsync();
+        Task exit = process.WaitForExitAsync();
+        try
+        {
+            await exit.WaitAsync(TimeSpan.FromSeconds(30));
+        }
+        catch (TimeoutException)
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+
+            await exit;
+            throw;
+        }
+
+        Assert.True(process.ExitCode == 0, $"{executable} exited with {process.ExitCode}: {await errors}");
+        return await output;
+    }
+}
+
+[AttributeUsage(AttributeTargets.Method)]
+public sealed class FFmpegIntegrationFactAttribute : FactAttribute
+{
+    public FFmpegIntegrationFactAttribute()
+    {
+        if (Environment.GetEnvironmentVariable("STREAMFORGE_RUN_INTEGRATION_TESTS") != "1")
+        {
+            Skip = "Set STREAMFORGE_RUN_INTEGRATION_TESTS=1 to run with a local FFmpeg installation.";
+        }
+    }
+}
