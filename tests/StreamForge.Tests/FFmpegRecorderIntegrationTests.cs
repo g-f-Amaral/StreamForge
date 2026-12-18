@@ -1,10 +1,12 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using StreamForge.Core;
 using Xunit;
 
 namespace StreamForge.Tests;
 
+[Collection("FFmpeg processes")]
 public sealed class FFmpegRecorderIntegrationTests
 {
     private readonly FFmpegRecorder recorder = new();
@@ -37,6 +39,37 @@ public sealed class FFmpegRecorderIntegrationTests
 
         await AssertPlayableAsync(destination);
         Assert.Empty(source.PartialFiles());
+    }
+
+    [FFmpegIntegrationFact]
+    public async Task RepeatedStopsFinalizeFilesAndLeaveNoRecordingProcess()
+    {
+        await using var manager = new RecordingManager(recorder);
+        for (int cycle = 0; cycle < 3; cycle++)
+        {
+            await using var source = await HlsTestSource.StartAsync();
+            string destination = source.Destination("cycle.mkv");
+            Recording recording = manager.StartRecording(source.Url("live.m3u8"), destination);
+            using var readiness = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            while (!recording.Completion.IsCompleted && recording.GetSnapshot().MediaDuration == TimeSpan.Zero)
+            {
+                await Task.Delay(50, readiness.Token);
+            }
+
+            Assert.Equal(RecordingStatus.Recording, recording.GetSnapshot().Status);
+            using Process? child = OperatingSystem.IsLinux() || OperatingSystem.IsWindows()
+                ? await GetRecordingProcessAsync() : null;
+            RecordingSnapshot result = await recording.StopAsync().WaitAsync(TimeSpan.FromSeconds(25));
+
+            Assert.Equal(RecordingStatus.Stopped, result.Status);
+            Assert.Empty(manager.GetActiveRecordings());
+            if (child is not null)
+            {
+                Assert.True(child.HasExited, $"FFmpeg process {child.Id} survived cycle {cycle + 1}.");
+            }
+            await AssertPlayableAsync(destination);
+            Assert.Empty(source.PartialFiles());
+        }
     }
 
     [FFmpegIntegrationFact]
@@ -88,26 +121,31 @@ public sealed class FFmpegRecorderIntegrationTests
     private async Task StopActiveRecordingAsync(HlsTestSource source, string playlist, string destination,
         Func<Task>? beforeStop = null)
     {
-        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var stop = new CancellationTokenSource();
+        using var readiness = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         Task recording = recorder.RecordAsync(source.Url(playlist), destination, stop.Token);
         Process? child = null;
+        bool readyToStop = false;
         try
         {
-            while (!recording.IsCompleted && !source.PartialFiles().Any(file => file.Length > 0))
+            while (!recording.IsCompleted && !readiness.IsCancellationRequested && !source.PartialFiles().Any(HasWrittenData))
             {
-                await Task.Delay(50, stop.Token);
+                await Task.Delay(50);
             }
 
+            Assert.False(readiness.IsCancellationRequested, $"FFmpeg did not write data. HTTP requests: {source.RequestSummary()}");
             Assert.False(recording.IsCompleted, "Expected the HLS recording to still be active.");
-            if (OperatingSystem.IsLinux())
+            if (OperatingSystem.IsLinux() || OperatingSystem.IsWindows())
             {
-                child = GetRecordingProcess();
+                child = await GetRecordingProcessAsync();
             }
 
             if (beforeStop is not null)
             {
                 await beforeStop();
             }
+
+            readyToStop = true;
         }
         finally
         {
@@ -116,7 +154,16 @@ public sealed class FFmpegRecorderIntegrationTests
                 await stop.CancelAsync();
                 try
                 {
-                    await recording.WaitAsync(TimeSpan.FromSeconds(25));
+                    Task completion = recording.WaitAsync(TimeSpan.FromSeconds(25));
+                    if (readyToStop)
+                    {
+                        await completion;
+                    }
+                    else
+                    {
+                        // Preserve the readiness failure if cleanup also throws.
+                        await completion.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    }
                 }
                 finally
                 {
@@ -129,8 +176,33 @@ public sealed class FFmpegRecorderIntegrationTests
         }
     }
 
-    private static Process GetRecordingProcess()
+    private static bool HasWrittenData(FileInfo file)
     {
+        try
+        {
+            // Directory entries on Windows can report a stale length while FFmpeg holds the file open.
+            using var stream = File.Open(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return stream.Length > 0;
+        }
+        catch (FileNotFoundException)
+        {
+            // FFmpeg can finish and the recorder move the file after enumeration.
+            return false;
+        }
+    }
+
+    private static async Task<Process> GetRecordingProcessAsync()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            string command = "Get-CimInstance -ClassName Win32_Process "
+                + $"-Filter \"ParentProcessId = {Environment.ProcessId} AND Name = 'ffmpeg.exe'\" "
+                + "| Select-Object -ExpandProperty ProcessId";
+            string output = await RunToolAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command]);
+            string pid = Assert.Single(output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+            return Process.GetProcessById(int.Parse(pid, CultureInfo.InvariantCulture));
+        }
+
         // Parent IDs in /proc distinguish this recording from unrelated FFmpeg processes.
         int? childId = null;
         string parent = $"PPid:\t{Environment.ProcessId}";
@@ -161,7 +233,7 @@ public sealed class FFmpegRecorderIntegrationTests
         return Process.GetProcessById(childId.Value);
     }
 
-    private static async Task AssertPlayableAsync(string path)
+    internal static async Task AssertPlayableAsync(string path)
     {
         Assert.True(new FileInfo(path).Length > 0);
         await RunToolAsync("ffmpeg", ["-v", "error", "-xerror", "-i", path, "-f", "null", "-"]);

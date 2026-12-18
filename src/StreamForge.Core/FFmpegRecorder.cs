@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 
 namespace StreamForge.Core;
 
@@ -7,6 +8,7 @@ public sealed class FFmpegRecorder
 {
     private static readonly TimeSpan VersionTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan ForcedExitTimeout = TimeSpan.FromSeconds(5);
     private static readonly (string Fragment, string Message)[] KnownErrors =
     [
         ("401 Unauthorized", "A fonte exige autenticação (HTTP 401)."),
@@ -33,30 +35,31 @@ public sealed class FFmpegRecorder
         cancellationToken.ThrowIfCancellationRequested();
 
         using var process = StartProcess(["-version"], redirectOutput: true);
-        Task<string> output = process.StandardOutput.ReadToEndAsync();
-        Task drainErrors = process.StandardError.BaseStream.CopyToAsync(Stream.Null);
-        Task exit = process.WaitForExitAsync();
+        using StreamReader output = process.StandardOutput;
+        using StreamReader errors = process.StandardError;
+        using var drain = new CancellationTokenSource();
+        using var exitWatch = new CancellationTokenSource();
+        CancellationToken drainToken = drain.Token;
+        string? versionOutput = null;
+        var versionReader = new ProcessPipeReader(async synchronous => versionOutput = synchronous
+            ? output.ReadToEnd() : await output.ReadToEndAsync(drainToken).ConfigureAwait(false), drainToken);
+        var diagnostic = new ProcessPipeReader(async synchronous =>
+        {
+            if (synchronous)
+            {
+                errors.BaseStream.CopyTo(Stream.Null);
+            }
+            else
+            {
+                await errors.BaseStream.CopyToAsync(Stream.Null, drainToken).ConfigureAwait(false);
+            }
+        }, drainToken);
 
-        try
-        {
-            await exit.WaitAsync(VersionTimeout, cancellationToken).ConfigureAwait(false);
-        }
-        catch (TimeoutException exception)
-        {
-            await KillAsync(process, exit).ConfigureAwait(false);
-            throw new TimeoutException("O FFmpeg não respondeu à consulta de versão.", exception);
-        }
-        catch (OperationCanceledException)
-        {
-            await KillAsync(process, exit).ConfigureAwait(false);
-            throw;
-        }
-        finally
-        {
-            await Task.WhenAll(output, drainErrors).ConfigureAwait(false);
-        }
+        Task exit = process.WaitForExitAsync(exitWatch.Token);
+        await WaitWithCleanupAsync(WaitForVersionAsync(process, exit, cancellationToken), exit, exitWatch, drain,
+            [versionReader, diagnostic]).ConfigureAwait(false);
 
-        using var lines = new StringReader(await output.ConfigureAwait(false));
+        using var lines = new StringReader(versionOutput ?? string.Empty);
         string? version = lines.ReadLine();
         if (process.ExitCode != 0 || version?.StartsWith("ffmpeg version ", StringComparison.Ordinal) != true)
         {
@@ -66,11 +69,33 @@ public sealed class FFmpegRecorder
         return version;
     }
 
+    private static async Task WaitForVersionAsync(Process process, Task exit, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await exit.WaitAsync(VersionTimeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException exception)
+        {
+            await KillAsync(process, exit).ConfigureAwait(false);
+            throw new TimeoutException("O FFmpeg não respondeu à consulta de versão.", exception);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            await KillAsync(process, exit).ConfigureAwait(false);
+            throw;
+        }
+    }
+
     /// <summary>
     /// Records an HLS source until it ends or the stop token requests a graceful stop.
     /// A successful stop saves the recording at the requested path.
     /// </summary>
-    public async Task RecordAsync(string sourceUrl, string outputPath, CancellationToken stopToken = default)
+    public Task RecordAsync(string sourceUrl, string outputPath, CancellationToken stopToken = default) =>
+        RecordAsync(sourceUrl, outputPath, null, stopToken);
+
+    internal async Task RecordAsync(string sourceUrl, string outputPath, Action<TimeSpan>? reportProgress,
+        CancellationToken stopToken)
     {
         if (!Uri.TryCreate(sourceUrl, UriKind.Absolute, out Uri? source)
             || (source.Scheme != Uri.UriSchemeHttp && source.Scheme != Uri.UriSchemeHttps))
@@ -98,36 +123,35 @@ public sealed class FFmpegRecorder
 
         stopToken.ThrowIfCancellationRequested();
         string workingPath = Path.Combine(directory, $".{Guid.NewGuid():N}.partial.mkv");
-        using var process = StartProcess(
-            [
-                "-hide_banner", "-loglevel", "error", "-nostats", "-n", "-stdin",
-                "-protocol_whitelist", "http,https,tcp,tls,crypto", "-f", "hls", "-i", sourceUrl,
-                "-c", "copy", "-abort_on", "empty_output", "-f", "matroska", workingPath
-            ],
-            redirectInput: true);
+        var arguments = new List<string> { "-hide_banner", "-loglevel", "error", "-nostats", "-n", "-stdin" };
+        if (reportProgress is not null)
+        {
+            arguments.AddRange(["-progress", "pipe:1", "-stats_period", "0.5"]);
+        }
 
-        using var drainCancellation = new CancellationTokenSource();
-        Task<string?> diagnostic = ReadDiagnosticAsync(process.StandardError, drainCancellation.Token);
-        Task exit = process.WaitForExitAsync();
-        string? detail;
-        try
+        arguments.AddRange([
+            "-protocol_whitelist", "http,https,tcp,tls,crypto", "-f", "hls", "-i", sourceUrl,
+            "-c", "copy", "-abort_on", "empty_output", "-f", "matroska", workingPath
+        ]);
+        using var process = StartProcess(arguments, redirectInput: true, redirectOutput: reportProgress is not null);
+        using StreamWriter input = process.StandardInput;
+        using StreamReader errors = process.StandardError;
+        using StreamReader? output = reportProgress is null ? null : process.StandardOutput;
+        using var drain = new CancellationTokenSource();
+        using var exitWatch = new CancellationTokenSource();
+        CancellationToken drainToken = drain.Token;
+        string? detail = null;
+        var diagnostic = new ProcessPipeReader(async synchronous =>
+            detail = await ReadDiagnosticAsync(errors, synchronous, drainToken).ConfigureAwait(false), drainToken);
+        var readers = new List<ProcessPipeReader> { diagnostic };
+        if (output is not null && reportProgress is not null)
         {
-            await exit.WaitAsync(stopToken).ConfigureAwait(false);
+            readers.Add(new ProcessPipeReader(synchronous => ReadProgressAsync(output, reportProgress, synchronous, drainToken), drainToken));
         }
-        catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
-        {
-            await StopAsync(process, exit, workingPath).ConfigureAwait(false);
-        }
-        finally
-        {
-            // A failed termination must not leave us waiting on an open stderr pipe.
-            if (!exit.IsCompletedSuccessfully)
-            {
-                drainCancellation.Cancel();
-            }
 
-            detail = await diagnostic.ConfigureAwait(false);
-        }
+        Task exit = process.WaitForExitAsync(exitWatch.Token);
+        await WaitWithCleanupAsync(WaitForRecordingAsync(process, input, exit, workingPath, stopToken), exit,
+            exitWatch, drain, readers).ConfigureAwait(false);
 
         var recording = new FileInfo(workingPath);
         if (process.ExitCode != 0 || !recording.Exists || recording.Length == 0)
@@ -148,46 +172,115 @@ public sealed class FFmpegRecorder
         }
     }
 
-    private static async Task<string?> ReadDiagnosticAsync(StreamReader errors, CancellationToken cancellationToken)
+    private static async Task WaitForRecordingAsync(Process process, StreamWriter input, Task exit,
+        string workingPath, CancellationToken stopToken)
+    {
+        try
+        {
+            await exit.WaitAsync(stopToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
+        {
+            await StopAsync(process, input, exit, workingPath).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task WaitWithCleanupAsync(Task operation, Task exit, CancellationTokenSource exitWatch,
+        CancellationTokenSource drain, IReadOnlyList<ProcessPipeReader> readers)
+    {
+        Exception? processError = null;
+        try
+        {
+            await operation.ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            processError = exception;
+            throw;
+        }
+        finally
+        {
+            if (!exit.IsCompleted)
+            {
+                await exitWatch.CancelAsync().ConfigureAwait(false);
+            }
+
+            await exit.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            try
+            {
+                await ProcessPipeReader.FinishAsync(exit.IsCompletedSuccessfully, drain, readers).ConfigureAwait(false);
+            }
+            catch (Exception cleanupError) when (processError is not null)
+            {
+                throw new IOException($"{processError.Message} {cleanupError.Message}",
+                    new AggregateException(processError, cleanupError));
+            }
+        }
+    }
+
+    private static async Task ReadProgressAsync(StreamReader output, Action<TimeSpan> reportProgress,
+        bool synchronous, CancellationToken cancellationToken)
+    {
+        const string timestampKey = "out_time_us=";
+        const long ticksPerMicrosecond = 10;
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            string? line = synchronous ? output.ReadLine() : await output.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+            if (line is null)
+            {
+                break;
+            }
+
+            if (line.StartsWith(timestampKey, StringComparison.Ordinal)
+                && long.TryParse(line.AsSpan(timestampKey.Length), NumberStyles.Integer,
+                    CultureInfo.InvariantCulture, out long microseconds)
+                && microseconds >= 0 && microseconds <= long.MaxValue / ticksPerMicrosecond)
+            {
+                reportProgress(TimeSpan.FromTicks(microseconds * ticksPerMicrosecond));
+            }
+        }
+    }
+
+    private static async Task<string?> ReadDiagnosticAsync(StreamReader errors, bool synchronous,
+        CancellationToken cancellationToken)
     {
         // FFmpeg can include URLs and credentials in stderr. Only fixed messages leave this method.
         const int overlap = 64;
         var buffer = new char[4096];
         int retained = 0;
         string? diagnostic = null;
-        try
+        while (!cancellationToken.IsCancellationRequested)
         {
-            int read;
-            while ((read = await errors.ReadAsync(buffer.AsMemory(retained), cancellationToken).ConfigureAwait(false)) > 0)
+            int read = synchronous ? errors.Read(buffer, retained, buffer.Length - retained)
+                : await errors.ReadAsync(buffer.AsMemory(retained), cancellationToken).ConfigureAwait(false);
+            if (read == 0)
             {
-                if (diagnostic is not null)
-                {
-                    continue;
-                }
-
-                ReadOnlySpan<char> text = buffer.AsSpan(0, retained + read);
-                foreach (var (fragment, message) in KnownErrors)
-                {
-                    if (text.Contains(fragment, StringComparison.OrdinalIgnoreCase))
-                    {
-                        diagnostic = message;
-                        break;
-                    }
-                }
-
-                retained = Math.Min(text.Length, overlap);
-                text[^retained..].CopyTo(buffer);
+                break;
             }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            // The original process error is reported by the caller.
+
+            if (diagnostic is not null)
+            {
+                continue;
+            }
+
+            ReadOnlySpan<char> text = buffer.AsSpan(0, retained + read);
+            foreach (var (fragment, message) in KnownErrors)
+            {
+                if (text.Contains(fragment, StringComparison.OrdinalIgnoreCase))
+                {
+                    diagnostic = message;
+                    break;
+                }
+            }
+
+            retained = Math.Min(text.Length, overlap);
+            text[^retained..].CopyTo(buffer);
         }
 
         return diagnostic;
     }
 
-    private Process StartProcess(string[] arguments, bool redirectInput = false, bool redirectOutput = false)
+    private Process StartProcess(IEnumerable<string> arguments, bool redirectInput = false, bool redirectOutput = false)
     {
         var startInfo = new ProcessStartInfo(executable)
         {
@@ -215,7 +308,7 @@ public sealed class FFmpegRecorder
         }
     }
 
-    private static async Task StopAsync(Process process, Task exit, string workingPath)
+    private static async Task StopAsync(Process process, StreamWriter input, Task exit, string workingPath)
     {
         if (exit.IsCompleted)
         {
@@ -228,8 +321,8 @@ public sealed class FFmpegRecorder
         {
             try
             {
-                await process.StandardInput.WriteLineAsync("q".AsMemory(), timeout.Token).ConfigureAwait(false);
-                await process.StandardInput.FlushAsync(timeout.Token).ConfigureAwait(false);
+                await input.WriteLineAsync("q".AsMemory(), timeout.Token).ConfigureAwait(false);
+                await input.FlushAsync(timeout.Token).ConfigureAwait(false);
             }
             catch (IOException)
             {
@@ -263,9 +356,22 @@ public sealed class FFmpegRecorder
             {
                 // The process exited between the wait and the termination attempt.
             }
+            catch (Exception exception) when (exception is Win32Exception or InvalidOperationException or AggregateException)
+            {
+                throw new IOException($"Não foi possível confirmar o encerramento da árvore do FFmpeg (PID {process.Id}).",
+                    exception);
+            }
         }
 
-        await exit.ConfigureAwait(false);
+        try
+        {
+            await exit.WaitAsync(ForcedExitTimeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException exception)
+        {
+            throw new IOException($"O FFmpeg (PID {process.Id}) pode continuar ativo após a tentativa de encerramento.", exception);
+        }
+
         return killed;
     }
 }
