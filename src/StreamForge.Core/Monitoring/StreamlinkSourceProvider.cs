@@ -60,7 +60,8 @@ public sealed class StreamlinkSourceProvider : ISourceProvider
     {
         if (!CanHandle(url))
         {
-            return new SourceObservation(SourceStatus.Unknown, "A fonte está fora da cobertura do Streamlink neste provedor.");
+            return new SourceObservation(SourceStatus.Unknown, "A fonte está fora da cobertura do Streamlink neste provedor.")
+                { IncompatibleMedia = true };
         }
 
         string? login = TwitchHelixProvider.GetChannelLogin(url);
@@ -71,12 +72,14 @@ public sealed class StreamlinkSourceProvider : ISourceProvider
             Version? detected = await DetectVersionAsync(cancellationToken).ConfigureAwait(false);
             if (detected is null)
             {
-                return new SourceObservation(SourceStatus.Unknown, "O Streamlink não está disponível ou não informou sua versão.");
+                return new SourceObservation(SourceStatus.Unknown, "O Streamlink não está disponível ou não informou sua versão.")
+                    { IncompatibleMedia = true };
             }
 
             if (detected != SupportedVersion)
             {
-                return new SourceObservation(SourceStatus.Unknown, $"Instale a versão validada do Streamlink ({SupportedVersion}).");
+                return new SourceObservation(SourceStatus.Unknown, $"Instale a versão validada do Streamlink ({SupportedVersion}).")
+                    { IncompatibleMedia = true };
             }
 
             StreamlinkResult result = await command!.RunAsync(["--json", toolUrl], cancellationToken).ConfigureAwait(false);
@@ -117,7 +120,8 @@ public sealed class StreamlinkSourceProvider : ISourceProvider
 
             if (ReadString(best, "type") != "hls")
             {
-                return new SourceObservation(SourceStatus.Unknown, "A variante do Streamlink está fora do formato HLS direto.");
+                return new SourceObservation(SourceStatus.Unknown, "A variante do Streamlink está fora do formato HLS direto.")
+                    { IncompatibleMedia = true };
             }
 
             if (!HasStandardHeaders(best))
@@ -128,7 +132,8 @@ public sealed class StreamlinkSourceProvider : ISourceProvider
             if (!TryReadMediaUrl(best, preferMaster: login is null, out Uri? media)
                 || (login is not null && media!.Scheme != Uri.UriSchemeHttps))
             {
-                return new SourceObservation(SourceStatus.Unknown, "O Streamlink não forneceu um manifesto HTTP(S) compatível.");
+                return new SourceObservation(SourceStatus.Unknown, "O Streamlink não forneceu um manifesto HTTP(S) compatível.")
+                    { IncompatibleMedia = true };
             }
 
             SourceObservation verified = await hls.CheckAsync(media!, previous, cancellationToken).ConfigureAwait(false);

@@ -21,6 +21,8 @@ public sealed record SourceObservation(SourceStatus Status, string? Detail = nul
     public Uri? RecordingUrl { get; init; }
     public TimeSpan? RetryAfter { get; init; }
     internal HlsProgress? Manifest { get; init; }
+    internal bool MediaNotFound { get; init; }
+    internal bool IncompatibleMedia { get; init; }
 }
 
 internal sealed record HlsProgress(string PlaylistPath, long Sequence, int SegmentCount, string LastSegment,

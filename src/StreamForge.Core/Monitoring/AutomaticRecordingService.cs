@@ -1,0 +1,507 @@
+using System.Globalization;
+
+namespace StreamForge.Core.Monitoring;
+
+public enum SourceMode
+{
+    Disabled,
+    Monitoring,
+    AutomaticRecording
+}
+
+public enum AutomaticRecordingFailure
+{
+    ResolutionFailed,
+    MediaUnavailable,
+    IncompatibleMedia,
+    Restricted,
+    RecorderFailed
+}
+
+public sealed record AutomaticSourceSnapshot(SourceSnapshot Source, SourceMode Mode, bool Resolving,
+    Recording? Recording, RecordingSnapshot? LastRecording, AutomaticRecordingFailure? Failure);
+
+/// <summary>Coordinates source monitoring and recording, and owns both services for shutdown.</summary>
+public sealed class AutomaticRecordingService : IAsyncDisposable
+{
+    private const int MaxResolutionFailures = 3;
+    private static readonly TimeSpan ResolutionTimeout = TimeSpan.FromSeconds(20);
+
+    private readonly object gate = new();
+    private readonly Dictionary<Guid, Entry> entries = [];
+    private readonly SourceMonitor monitor;
+    private readonly RecordingManager recorder;
+    private readonly StreamlinkSourceProvider? streamlink;
+    private readonly string directory;
+    private readonly TimeProvider clock;
+    private readonly SemaphoreSlim resolutionCapacity;
+    private Task? shutdown;
+
+    public AutomaticRecordingService(IEnumerable<ISourceProvider> providers, string outputDirectory,
+        RecordingManager? recorder = null, StreamlinkSourceProvider? streamlink = null,
+        int maxConcurrentResolutions = 4, TimeProvider? clock = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputDirectory);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxConcurrentResolutions);
+        directory = Path.GetFullPath(outputDirectory);
+        if (!Directory.Exists(directory))
+        {
+            throw new DirectoryNotFoundException("A pasta de gravações não existe.");
+        }
+
+        this.clock = clock ?? TimeProvider.System;
+        monitor = new SourceMonitor(providers, clock: this.clock);
+        monitor.ObservationUpdated += Observe;
+        this.recorder = recorder ?? new RecordingManager();
+        this.streamlink = streamlink;
+        resolutionCapacity = new SemaphoreSlim(maxConcurrentResolutions, maxConcurrentResolutions);
+    }
+
+    public MonitoredSource Register(string name, Uri url, TimeSpan pollInterval, SourceMode mode = SourceMode.Monitoring)
+    {
+        ValidateMode(mode);
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(shutdown is not null, this);
+            MonitoredSource source = monitor.Register(name, url, pollInterval, mode != SourceMode.Disabled);
+            entries.Add(source.Id, new Entry(source, monitor.GetProvider(source.Id), mode));
+            return source;
+        }
+    }
+
+    public void SetMode(Guid sourceId, SourceMode mode)
+    {
+        ValidateMode(mode);
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(shutdown is not null, this);
+            Entry entry = entries[sourceId];
+            if (entry.Mode == mode)
+            {
+                return;
+            }
+
+            entry.Mode = mode;
+            monitor.SetEnabled(sourceId, mode != SourceMode.Disabled);
+            if (entry.Pending is { } pending && (mode == SourceMode.Disabled
+                || (pending.Automatic && mode != SourceMode.AutomaticRecording)))
+            {
+                pending.Cancel();
+            }
+
+            TryStartAutomatic(entry);
+        }
+    }
+
+    public IReadOnlyList<AutomaticSourceSnapshot> GetSnapshots()
+    {
+        lock (gate)
+        {
+            return monitor.GetSnapshots().Select(snapshot =>
+            {
+                Entry entry = entries[snapshot.Source.Id];
+                RefreshRecording(entry);
+                return new AutomaticSourceSnapshot(snapshot, entry.Mode, entry.Pending is not null,
+                    entry.Recording, entry.LastRecording, entry.Failure);
+            }).ToArray();
+        }
+    }
+
+    /// <summary>Explicitly starts a currently online source, including a previously stopped broadcast.</summary>
+    public Task<Recording?> StartManualAsync(Guid sourceId, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(shutdown is not null, this);
+            Entry entry = entries[sourceId];
+            RefreshRecording(entry);
+            return CanStart(entry) && entry.Broadcast is { } broadcast && entry.Observed is { } observed
+                ? StartResolution(entry, broadcast, observed.Observation, automatic: false, cancellationToken)
+                : Task.FromResult<Recording?>(null);
+        }
+    }
+
+    /// <summary>Stops the session or cancels the pending start, suppressing automatic starts for that broadcast.</summary>
+    public async Task<RecordingSnapshot?> StopAsync(Guid sourceId)
+    {
+        Task<RecordingSnapshot>? stopping = null;
+        Task<Recording?>? resolving = null;
+        lock (gate)
+        {
+            Entry entry = entries[sourceId];
+            RefreshRecording(entry);
+            if (entry.Recording is { } recording)
+            {
+                stopping = recording.StopAsync();
+            }
+            else if (entry.Pending is { } pending)
+            {
+                pending.Broadcast.Handled = true;
+                pending.Cancel();
+                resolving = entry.Worker;
+            }
+        }
+
+        if (resolving is not null)
+        {
+            await resolving.ConfigureAwait(false);
+        }
+
+        return stopping is null ? null : await stopping.ConfigureAwait(false);
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        lock (gate)
+        {
+            if (shutdown is null)
+            {
+                monitor.ObservationUpdated -= Observe;
+                foreach (Entry entry in entries.Values)
+                {
+                    entry.Pending?.Cancel();
+                }
+
+                shutdown = FinishAsync(entries.Values.Select(entry => entry.Worker).ToArray());
+            }
+
+            return new ValueTask(shutdown);
+        }
+    }
+
+    private async Task FinishAsync(Task<Recording?>[] workers)
+    {
+        try
+        {
+            await Task.WhenAll(monitor.DisposeAsync().AsTask(), Task.WhenAll(workers)).ConfigureAwait(false);
+        }
+        finally
+        {
+            resolutionCapacity.Dispose();
+            await recorder.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private void Observe(SourceSnapshot snapshot)
+    {
+        lock (gate)
+        {
+            if (shutdown is not null || !monitor.IsCurrent(snapshot))
+            {
+                return;
+            }
+
+            Entry entry = entries[snapshot.Source.Id];
+            entry.Observed = snapshot;
+            RefreshRecording(entry);
+            if (snapshot.Observation.Status == SourceStatus.Offline)
+            {
+                entry.Broadcast = null;
+                entry.Failure = null;
+                entry.Pending?.Cancel();
+            }
+            else if (snapshot.Observation.Status == SourceStatus.Restricted)
+            {
+                entry.Failure = AutomaticRecordingFailure.Restricted;
+                if (entry.Broadcast is { } restricted)
+                {
+                    restricted.Handled = true;
+                    restricted.Probe = null;
+                }
+
+                entry.Pending?.Cancel();
+            }
+            else if (snapshot.Observation.Status == SourceStatus.Online)
+            {
+                Broadcast? broadcast = TrackBroadcast(entry, snapshot.Observation.BroadcastId);
+                if (entry.Broadcast != broadcast)
+                {
+                    entry.Broadcast = broadcast;
+                    entry.Failure = null;
+                    entry.Pending?.Cancel();
+                }
+
+                TryStartAutomatic(entry);
+            }
+        }
+    }
+
+    private static Broadcast? TrackBroadcast(Entry entry, string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            return entry.Broadcast ?? (entry.IdentifiedBroadcasts.Count == 0 ? new Broadcast() : null);
+        }
+
+        if (entry.IdentifiedBroadcasts.TryGetValue(id, out Broadcast? known))
+        {
+            return known;
+        }
+
+        // An identifier arriving late must inherit any stop or start already recorded in this online period.
+        Broadcast broadcast = entry.Broadcast is { Id: null } current ? current : new Broadcast();
+        broadcast.Id = id;
+        entry.IdentifiedBroadcasts.Add(id, broadcast);
+        return broadcast;
+    }
+
+    private void TryStartAutomatic(Entry entry)
+    {
+        RefreshRecording(entry);
+        if (entry.Mode == SourceMode.AutomaticRecording && CanStart(entry)
+            && entry.Broadcast is { Handled: false } broadcast && entry.Observed is { } observed
+            && broadcast.RetryAt <= clock.GetUtcNow())
+        {
+            StartResolution(entry, broadcast, observed.Observation, automatic: true, CancellationToken.None);
+        }
+    }
+
+    private bool CanStart(Entry entry) => entry.Mode != SourceMode.Disabled
+        && entry.Pending is null && entry.Recording is null
+        && entry.Observed is { Enabled: true, Observation.Status: SourceStatus.Online } observed && monitor.IsCurrent(observed);
+
+    private Task<Recording?> StartResolution(Entry entry, Broadcast broadcast, SourceObservation observation,
+        bool automatic, CancellationToken cancellationToken)
+    {
+        var pending = new Resolution(broadcast, automatic, cancellationToken);
+        entry.Pending = pending;
+        entry.Failure = null;
+        entry.Worker = ResolveAndStartAsync(entry, pending, observation, broadcast.Id);
+        return entry.Worker;
+    }
+
+    private async Task<Recording?> ResolveAndStartAsync(Entry entry, Resolution pending, SourceObservation observation,
+        string? expectedId)
+    {
+        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+        try
+        {
+            SourceObservation resolved = await ResolveAsync(entry, pending, observation, expectedId).ConfigureAwait(false);
+            lock (gate)
+            {
+                if (shutdown is not null || pending.Stop.IsCancellationRequested || entry.Broadcast != pending.Broadcast
+                    || entry.Observed is not { Enabled: true, Observation.Status: SourceStatus.Online } current
+                    || !monitor.IsCurrent(current) || entry.Mode == SourceMode.Disabled
+                    || (pending.Automatic && entry.Mode != SourceMode.AutomaticRecording))
+                {
+                    return null;
+                }
+
+                if (resolved.Status != SourceStatus.Online || !IsRecordingUrl(resolved.RecordingUrl)
+                    || (expectedId is not null && resolved.BroadcastId is not null && resolved.BroadcastId != expectedId))
+                {
+                    SetResolutionFailure(entry, pending, resolved);
+                    return null;
+                }
+
+                pending.Broadcast.Handled = true;
+                pending.Broadcast.Probe = null;
+                try
+                {
+                    entry.Recording = recorder.StartRecording(resolved.RecordingUrl!.AbsoluteUri, CreateOutputPath(entry.Source));
+                    return entry.Recording;
+                }
+                catch (ObjectDisposedException)
+                {
+                    entry.Failure = AutomaticRecordingFailure.RecorderFailed;
+                    return null;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (pending.Stop.IsCancellationRequested)
+        {
+            return null;
+        }
+        finally
+        {
+            Task cancellation;
+            lock (gate)
+            {
+                pending.Finishing = true;
+                cancellation = pending.CancellationTask;
+            }
+
+            try
+            {
+                await cancellation.ConfigureAwait(false);
+            }
+            finally
+            {
+                pending.Stop.Dispose();
+                lock (gate)
+                {
+                    entry.Pending = null;
+                }
+            }
+        }
+    }
+
+    private async Task<SourceObservation> ResolveAsync(Entry entry, Resolution pending, SourceObservation observation,
+        string? expectedId)
+    {
+        CancellationToken stop = pending.Stop.Token;
+        await resolutionCapacity.WaitAsync(stop).ConfigureAwait(false);
+        try
+        {
+            using var timeout = new CancellationTokenSource(ResolutionTimeout, clock);
+            using var check = CancellationTokenSource.CreateLinkedTokenSource(stop, timeout.Token);
+            if (entry.Provider is TwitchHelixProvider)
+            {
+                if (streamlink is null)
+                {
+                    return new SourceObservation(SourceStatus.Unknown) { IncompatibleMedia = true };
+                }
+
+                SourceObservation media = await streamlink.CheckAsync(entry.Source.Url, pending.Broadcast.Probe, check.Token)
+                    .ConfigureAwait(false);
+                if (media.Status != SourceStatus.Online || media.RecordingUrl is null)
+                {
+                    return media;
+                }
+
+                SourceObservation broadcast = await entry.Provider.CheckAsync(entry.Source.Url, observation, check.Token)
+                    .ConfigureAwait(false);
+                if (broadcast.Status != SourceStatus.Online)
+                {
+                    return broadcast with { RecordingUrl = null };
+                }
+
+                return broadcast.BroadcastId == expectedId ? media with { BroadcastId = broadcast.BroadcastId }
+                    : new SourceObservation(SourceStatus.Unknown);
+            }
+
+            // The monitoring result is evidence of liveness, never the URL handed to FFmpeg.
+            return await entry.Provider.CheckAsync(entry.Source.Url, observation with { RecordingUrl = null }, check.Token)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            return new SourceObservation(SourceStatus.Unknown);
+        }
+        finally
+        {
+            resolutionCapacity.Release();
+        }
+    }
+
+    private void SetResolutionFailure(Entry entry, Resolution pending, SourceObservation resolved)
+    {
+        AutomaticRecordingFailure failure = resolved.Status switch
+        {
+            SourceStatus.Restricted => AutomaticRecordingFailure.Restricted,
+            _ when resolved.MediaNotFound => AutomaticRecordingFailure.MediaUnavailable,
+            SourceStatus.Offline => AutomaticRecordingFailure.MediaUnavailable,
+            _ when resolved.IncompatibleMedia || (resolved.Status == SourceStatus.Online && !IsRecordingUrl(resolved.RecordingUrl))
+                => AutomaticRecordingFailure.IncompatibleMedia,
+            _ => AutomaticRecordingFailure.ResolutionFailed
+        };
+        entry.Failure = failure;
+        if (!pending.Automatic)
+        {
+            return;
+        }
+
+        Broadcast broadcast = pending.Broadcast;
+        broadcast.Failures++;
+        broadcast.Handled = failure is AutomaticRecordingFailure.Restricted or AutomaticRecordingFailure.IncompatibleMedia
+            || broadcast.Failures >= MaxResolutionFailures;
+        if (broadcast.Handled)
+        {
+            broadcast.Probe = null;
+            return;
+        }
+
+        broadcast.Probe = resolved with { RecordingUrl = null };
+        TimeSpan delay = entry.Source.PollInterval * (1 << (broadcast.Failures - 1));
+        if (resolved.RetryAfter is { } retryAfter && retryAfter > delay)
+        {
+            delay = retryAfter;
+        }
+
+        DateTimeOffset now = clock.GetUtcNow();
+        broadcast.RetryAt = delay >= DateTimeOffset.MaxValue - now ? DateTimeOffset.MaxValue : now + delay;
+    }
+
+    private static void RefreshRecording(Entry entry)
+    {
+        if (entry.Recording is not { Completion.IsCompletedSuccessfully: true } recording)
+        {
+            return;
+        }
+
+        entry.LastRecording = recording.Completion.Result;
+        entry.Recording = null;
+        if (entry.LastRecording.Status == RecordingStatus.Failed)
+        {
+            entry.Failure = AutomaticRecordingFailure.RecorderFailed;
+        }
+    }
+
+    private string CreateOutputPath(MonitoredSource source)
+    {
+        string safeName = new(source.Name.Take(48)
+            .Select(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_' ? character : '_').ToArray());
+        string timestamp = clock.GetUtcNow().ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+        return Path.Combine(directory, $"{safeName}-{timestamp}-{Guid.NewGuid():N}.mkv");
+    }
+
+    private static bool IsRecordingUrl(Uri? url) => url is { IsAbsoluteUri: true, UserInfo.Length: 0 }
+        && url.Scheme is "http" or "https";
+
+    private static void ValidateMode(SourceMode mode)
+    {
+        if (!Enum.IsDefined(mode))
+        {
+            throw new ArgumentOutOfRangeException(nameof(mode));
+        }
+    }
+
+    private sealed class Entry(MonitoredSource source, ISourceProvider provider, SourceMode mode)
+    {
+        public MonitoredSource Source { get; } = source;
+        public ISourceProvider Provider { get; } = provider;
+        public SourceMode Mode { get; set; } = mode;
+        public SourceSnapshot? Observed { get; set; }
+        public Broadcast? Broadcast { get; set; }
+        public Dictionary<string, Broadcast> IdentifiedBroadcasts { get; } = new(StringComparer.Ordinal);
+        public Resolution? Pending { get; set; }
+        public Task<Recording?> Worker { get; set; } = Task.FromResult<Recording?>(null);
+        public Recording? Recording { get; set; }
+        public RecordingSnapshot? LastRecording { get; set; }
+        public AutomaticRecordingFailure? Failure { get; set; }
+    }
+
+    private sealed class Broadcast
+    {
+        public string? Id { get; set; }
+        public bool Handled { get; set; }
+        public int Failures { get; set; }
+        public DateTimeOffset RetryAt { get; set; }
+        public SourceObservation? Probe { get; set; }
+    }
+
+    private sealed class Resolution(Broadcast broadcast, bool automatic, CancellationToken cancellationToken)
+    {
+        private bool cancelRequested;
+
+        public Broadcast Broadcast { get; } = broadcast;
+        public bool Automatic { get; } = automatic;
+        public CancellationTokenSource Stop { get; } = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        public bool Finishing { get; set; }
+        public Task CancellationTask { get; private set; } = Task.CompletedTask;
+
+        public void Cancel()
+        {
+            if (!Finishing && !cancelRequested)
+            {
+                cancelRequested = true;
+                CancellationTask = Stop.CancelAsync();
+            }
+        }
+    }
+}

@@ -13,6 +13,8 @@ public sealed class SourceMonitor : IAsyncDisposable
     private readonly TimeProvider clock;
     private Task? shutdown;
 
+    internal event Action<SourceSnapshot>? ObservationUpdated;
+
     public SourceMonitor(IEnumerable<ISourceProvider> providers, int maxConcurrentChecks = 4,
         TimeSpan? checkTimeout = null, TimeProvider? clock = null)
     {
@@ -86,6 +88,22 @@ public sealed class SourceMonitor : IAsyncDisposable
         }
     }
 
+    internal ISourceProvider GetProvider(Guid id)
+    {
+        lock (gate)
+        {
+            return entries[id].Provider;
+        }
+    }
+
+    internal bool IsCurrent(SourceSnapshot snapshot)
+    {
+        lock (gate)
+        {
+            return ReferenceEquals(entries[snapshot.Source.Id].Snapshot, snapshot);
+        }
+    }
+
     public ValueTask DisposeAsync()
     {
         lock (gate)
@@ -152,6 +170,7 @@ public sealed class SourceMonitor : IAsyncDisposable
             while (!stop.IsCancellationRequested)
             {
                 SourceObservation observation = await CheckAsync(entry, previous, stop).ConfigureAwait(false);
+                SourceSnapshot snapshot;
                 lock (gate)
                 {
                     if (entry.ActiveRun != run)
@@ -159,7 +178,7 @@ public sealed class SourceMonitor : IAsyncDisposable
                         break;
                     }
 
-                    entry.Snapshot = entry.Snapshot with
+                    snapshot = entry.Snapshot = entry.Snapshot with
                     {
                         Observation = observation,
                         LastCheckedAt = clock.GetUtcNow(),
@@ -167,6 +186,8 @@ public sealed class SourceMonitor : IAsyncDisposable
                             ? entry.Snapshot.LastConfirmedStatus : observation.Status
                     };
                 }
+
+                ObservationUpdated?.Invoke(snapshot);
 
                 previous = observation;
                 failures = observation.Status == SourceStatus.Unknown ? Math.Min(failures + 1, 3) : 0;

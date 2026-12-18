@@ -62,7 +62,7 @@ public sealed class HlsSourceProvider : ISourceProvider
             {
                 return media.Failure.Status == SourceStatus.Offline
                     ? new SourceObservation(SourceStatus.Unknown, "A variante padrão do manifesto master está indisponível.")
-                        { Qualities = qualities }
+                        { Qualities = qualities, MediaNotFound = true }
                     : media.Failure with { Qualities = qualities };
             }
 
@@ -90,7 +90,7 @@ public sealed class HlsSourceProvider : ISourceProvider
         if (playlist.Variants.Count != 0 || playlist.TargetDuration == 0)
         {
             return new SourceObservation(SourceStatus.Unknown, "A fonte não expôs uma playlist de mídia HLS suportada.")
-                { Qualities = qualities };
+                { Qualities = qualities, IncompatibleMedia = true };
         }
 
         if (playlist.Ended)
@@ -134,7 +134,8 @@ public sealed class HlsSourceProvider : ISourceProvider
         SourceObservation? failure = (int)response.StatusCode switch
         {
             401 or 403 or 451 => new(SourceStatus.Restricted, $"Acesso restrito ao manifesto (HTTP {(int)response.StatusCode})."),
-            404 or 410 => new(SourceStatus.Offline, $"Manifesto indisponível (HTTP {(int)response.StatusCode})."),
+            404 or 410 => new SourceObservation(SourceStatus.Offline, $"Manifesto indisponível (HTTP {(int)response.StatusCode}).")
+                { MediaNotFound = true },
             _ when !response.IsSuccessStatusCode => new(SourceStatus.Unknown, $"Falha ao consultar o manifesto (HTTP {(int)response.StatusCode})."),
             _ => null
         };
@@ -171,7 +172,8 @@ public sealed class HlsSourceProvider : ISourceProvider
 
         Playlist? playlist = ParsePlaylist(text.ToString(), effectiveUrl);
         return new(effectiveUrl, playlist,
-            playlist is null ? new SourceObservation(SourceStatus.Unknown, "Manifesto HLS inválido ou incompatível.") : null);
+            playlist is null ? new SourceObservation(SourceStatus.Unknown, "Manifesto HLS inválido ou incompatível.")
+                { IncompatibleMedia = true } : null);
     }
 
     private static Playlist? ParsePlaylist(string text, Uri baseUrl)

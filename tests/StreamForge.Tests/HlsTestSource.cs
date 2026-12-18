@@ -64,6 +64,8 @@ internal sealed class HlsTestSource : IAsyncDisposable
     public void SetResponse(string name, string body, string status = "200 OK", int? retryAfter = null) =>
         responses[name] = new FixtureResponse(status, Encoding.UTF8.GetBytes(body), retryAfter);
 
+    public void ClearResponse(string name) => responses.TryRemove(name, out _);
+
     public async ValueTask DisposeAsync()
     {
         await shutdown.CancelAsync();
