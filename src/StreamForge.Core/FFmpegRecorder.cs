@@ -131,10 +131,15 @@ public sealed class FFmpegRecorder
             arguments.AddRange(["-progress", "pipe:1", "-stats_period", "0.5"]);
         }
 
-        arguments.AddRange([
-            "-protocol_whitelist", "http,https,tcp,tls,crypto", "-f", "hls", "-i", sourceUrl,
-            "-c", "copy", "-abort_on", "empty_output"
-        ]);
+        arguments.AddRange(["-protocol_whitelist", "http,https,tcp,tls,crypto", "-f", "hls"]);
+        if (limits?.MaximumDuration is not null)
+        {
+            // Recent HLS demuxers can include the skipped start of the live window in the input timeline.
+            // Begin at the first available segment so that skipped time does not consume the -t budget.
+            arguments.AddRange(["-live_start_index", "0"]);
+        }
+
+        arguments.AddRange(["-i", sourceUrl, "-c", "copy", "-abort_on", "empty_output"]);
         if (limits?.MaximumDuration is { } maximumDuration)
         {
             arguments.AddRange(["-t", RecordingLimits.Seconds(maximumDuration)]);
