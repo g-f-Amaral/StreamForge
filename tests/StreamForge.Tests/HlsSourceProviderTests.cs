@@ -58,7 +58,10 @@ public sealed class HlsSourceProviderTests
 
         Assert.Equal(SourceStatus.Online, live.Status);
         Assert.Equal(new Uri(source.Url("live/hd/index.m3u8")), live.RecordingUrl);
-        Assert.Equal([new SourceQuality(1280, 720, 1500000), new SourceQuality(640, 360, 500000)], live.Qualities);
+        Assert.Equal([
+            new SourceQuality(1280, 720, 1500000) { Codecs = "avc1.64001f,mp4a.40.2" },
+            new SourceQuality(640, 360, 500000)
+        ], live.Qualities);
 
         source.SetResponse("live/master.m3u8", """
             #EXTM3U

@@ -62,6 +62,27 @@ public sealed class RecordingSettingsTests
         Task<SourceObservation> Check(QualityPreference quality) => hls.CheckAsync(url, null, quality, CancellationToken.None);
     }
 
+    [Fact]
+    public async Task InvalidSettingsAreRejectedBeforeRegisteringOrChangingTheSource()
+    {
+        await using var fixture = await HlsTestSource.StartAsync(generateMedia: false);
+        await using var service = new AutomaticRecordingService([new HlsSourceProvider()], fixture.Destination("."));
+        var url = new Uri(fixture.Url("live.m3u8"));
+        RecordingSettings defaults = new();
+        Assert.Throws<ArgumentOutOfRangeException>(() => service.Register("Invalid", url, PollInterval, SourceMode.Disabled,
+            defaults with { Limits = new() { MaximumDuration = TimeSpan.Zero } }));
+        Assert.Empty(service.GetSnapshots());
+
+        MonitoredSource source = service.Register("Source", url, PollInterval, SourceMode.Disabled);
+        Assert.Throws<ArgumentException>(() => service.SetRecordingSettings(source.Id,
+            defaults with { Quality = new() { Mode = QualityMode.MaximumHeight } }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => service.SetRecordingSettings(source.Id,
+            defaults with { Limits = new() { SegmentDuration = TimeSpan.FromSeconds(-1) } }));
+        Assert.Throws<DirectoryNotFoundException>(() => service.SetRecordingSettings(source.Id,
+            defaults with { OutputDirectory = fixture.Destination("missing") }));
+        Assert.Equal(defaults, Assert.Single(service.GetSnapshots()).Settings);
+    }
+
     [FFmpegIntegrationFact]
     public async Task AutomaticSourceSelectsVariantAndDisablesOnlyAfterBoundedSegmentedSession()
     {
