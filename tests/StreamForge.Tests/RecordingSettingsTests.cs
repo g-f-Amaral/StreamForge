@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using StreamForge.Core;
 using StreamForge.Core.Monitoring;
 using Xunit;
@@ -120,7 +121,7 @@ public sealed class RecordingSettingsTests
             string height = await FFmpegRecorderIntegrationTests.RunToolAsync("ffprobe",
                 ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height", "-of", "default=nokey=1:noprint_wrappers=1", path]);
             Assert.Equal("180", height.Trim());
-            double duration = await ReadDurationAsync(path);
+            double duration = await ReadSegmentVideoDurationAsync(path);
             Assert.InRange(duration, 1.8, 3.2);
             total += duration;
         }
@@ -225,6 +226,25 @@ public sealed class RecordingSettingsTests
         }
 
         Assert.True(File.Exists(Assert.Single(result.PartialFiles)));
+    }
+
+    private static async Task<double> ReadSegmentVideoDurationAsync(string path)
+    {
+        // Some Matroska muxer versions report a container duration based on the session timeline.
+        // Measure the actual video carried by this segment and verify it starts on a keyframe.
+        string output = await FFmpegRecorderIntegrationTests.RunToolAsync("ffprobe",
+            ["-v", "error", "-select_streams", "v:0", "-show_packets", "-show_entries",
+                "packet=pts_time,duration_time,flags", "-of", "json", path]);
+        using JsonDocument probe = JsonDocument.Parse(output);
+        JsonElement[] packets = probe.RootElement.GetProperty("packets").EnumerateArray().ToArray();
+        Assert.NotEmpty(packets);
+        Assert.StartsWith("K", packets[0].GetProperty("flags").GetString());
+        double[] timestamps = packets.Select(packet => ReadTimestamp(packet, "pts_time")).ToArray();
+        double end = packets.Max(packet => ReadTimestamp(packet, "pts_time") + ReadTimestamp(packet, "duration_time"));
+        return end - timestamps.Min();
+
+        static double ReadTimestamp(JsonElement packet, string field) =>
+            double.Parse(packet.GetProperty(field).GetString()!, CultureInfo.InvariantCulture);
     }
 
     private static async Task<double> ReadDurationAsync(string path)
