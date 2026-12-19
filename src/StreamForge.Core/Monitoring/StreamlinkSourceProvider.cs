@@ -56,7 +56,11 @@ public sealed class StreamlinkSourceProvider : ISourceProvider
         }
     }
 
-    public async Task<SourceObservation> CheckAsync(Uri url, SourceObservation? previous, CancellationToken cancellationToken)
+    public Task<SourceObservation> CheckAsync(Uri url, SourceObservation? previous, CancellationToken cancellationToken) =>
+        CheckAsync(url, previous, null, cancellationToken);
+
+    internal async Task<SourceObservation> CheckAsync(Uri url, SourceObservation? previous,
+        QualityPreference? preference, CancellationToken cancellationToken)
     {
         if (!CanHandle(url))
         {
@@ -118,26 +122,63 @@ public sealed class StreamlinkSourceProvider : ISourceProvider
                 return new SourceObservation(SourceStatus.Unknown, "O Streamlink não indicou uma variante padrão.");
             }
 
-            if (ReadString(best, "type") != "hls")
+            IReadOnlyList<SourceQuality> qualities = ReadQualities(streams);
+            SourceQuality? chosen = null;
+            JsonElement selected = best;
+            if (preference?.Mode == QualityMode.Worst && streams.TryGetProperty("worst", out JsonElement worst))
+            {
+                selected = worst;
+            }
+            else if (preference is { Mode: QualityMode.Specific or QualityMode.MaximumHeight })
+            {
+                // For an explicit Best fallback use the native alias even when its resolution is unknown.
+                QualityPreference requested = preference.Fallback == UnavailableQuality.Best
+                    ? preference with { Fallback = UnavailableQuality.Fail } : preference;
+                chosen = requested.Select(qualities.OrderByDescending(quality => quality.Height)
+                    .ThenByDescending(quality => quality.FrameRate).ToArray());
+                if (chosen is not null)
+                {
+                    selected = streams.GetProperty(chosen.Label!);
+                }
+                else if (preference.Mode != QualityMode.Specific || preference.Fallback != UnavailableQuality.Best)
+                {
+                    return QualityPreference.Unavailable(qualities);
+                }
+            }
+            else if (preference?.Mode == QualityMode.Worst)
+            {
+                chosen = qualities.OrderBy(quality => quality.Height is null).ThenBy(quality => quality.Height)
+                    .ThenBy(quality => quality.FrameRate).FirstOrDefault();
+                if (chosen is not null)
+                {
+                    selected = streams.GetProperty(chosen.Label!);
+                }
+            }
+
+            if (ReadString(selected, "type") != "hls")
             {
                 return new SourceObservation(SourceStatus.Unknown, "A variante do Streamlink está fora do formato HLS direto.")
                     { IncompatibleMedia = true };
             }
 
-            if (!HasStandardHeaders(best))
+            if (!HasStandardHeaders(selected))
             {
                 return new SourceObservation(SourceStatus.Restricted, "A variante exige cabeçalhos que este provedor não encaminha.");
             }
 
-            if (!TryReadMediaUrl(best, preferMaster: login is null, out Uri? media)
+            bool allowMaster = login is null && (preference is null || preference.Mode == QualityMode.Best);
+            if (!TryReadMediaUrl(selected, preferMaster: allowMaster, out Uri? media)
                 || (login is not null && media!.Scheme != Uri.UriSchemeHttps))
             {
                 return new SourceObservation(SourceStatus.Unknown, "O Streamlink não forneceu um manifesto HTTP(S) compatível.")
                     { IncompatibleMedia = true };
             }
 
-            SourceObservation verified = await hls.CheckAsync(media!, previous, cancellationToken).ConfigureAwait(false);
-            return verified with { Qualities = ReadQualities(streams) };
+            SourceObservation verified = await hls.CheckAsync(media!, previous, null, cancellationToken, allowMaster).ConfigureAwait(false);
+            string? selectedUrl = ReadString(selected, "url");
+            chosen ??= selectedUrl is null ? null : qualities.FirstOrDefault(quality =>
+                ReadString(streams.GetProperty(quality.Label!), "url") == selectedUrl);
+            return verified with { Qualities = qualities, SelectedQuality = verified.SelectedQuality ?? chosen };
         }
         catch (TimeoutException)
         {
@@ -229,7 +270,10 @@ public sealed class StreamlinkSourceProvider : ISourceProvider
             int separator = item.Name.IndexOf('p');
             int? height = separator > 0 && int.TryParse(item.Name.AsSpan(0, separator), NumberStyles.None,
                 CultureInfo.InvariantCulture, out int pixels) && pixels > 0 ? pixels : null;
-            qualities.Add(new SourceQuality(null, height, 0) { Label = item.Name });
+            decimal? frameRate = height is not null && decimal.TryParse(item.Name.AsSpan(separator + 1), NumberStyles.None,
+                CultureInfo.InvariantCulture, out decimal fps) && fps > 0 ? fps : null;
+            qualities.Add(new SourceQuality(null, height, 0)
+                { Label = item.Name, VariantId = item.Name, FrameRate = frameRate });
         }
 
         return qualities.AsReadOnly();

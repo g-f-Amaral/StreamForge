@@ -28,7 +28,11 @@ public sealed class HlsSourceProvider : ISourceProvider
 
     public bool CanHandle(Uri url) => IsHttpUrl(url);
 
-    public async Task<SourceObservation> CheckAsync(Uri url, SourceObservation? previous, CancellationToken cancellationToken)
+    public Task<SourceObservation> CheckAsync(Uri url, SourceObservation? previous, CancellationToken cancellationToken) =>
+        CheckAsync(url, previous, null, cancellationToken);
+
+    internal async Task<SourceObservation> CheckAsync(Uri url, SourceObservation? previous,
+        QualityPreference? preference, CancellationToken cancellationToken, bool allowMaster = true)
     {
         if (!CanHandle(url))
         {
@@ -51,22 +55,43 @@ public sealed class HlsSourceProvider : ISourceProvider
 
             if (playlist.Variants.Count == 0)
             {
-                return ObserveMedia(root.Url, playlist, previous, [], true);
+                SourceObservation observed = ObserveMedia(root.Url, playlist, previous, [], true);
+                return observed.Status is SourceStatus.Offline or SourceStatus.Restricted
+                    || observed.IncompatibleMedia || preference?.AcceptsUnknown != false
+                    ? observed : QualityPreference.Unavailable([]);
+            }
+
+            if (!allowMaster)
+            {
+                return new SourceObservation(SourceStatus.Unknown, "O provedor não retornou uma playlist de mídia direta.")
+                    { IncompatibleMedia = true };
             }
 
             Variant[] variants = playlist.Variants.OrderByDescending(variant => variant.Quality.Bandwidth).ToArray();
             IReadOnlyList<SourceQuality> qualities = Array.AsReadOnly(variants.Select(variant => variant.Quality).ToArray());
-            Variant selected = variants[0];
+            Variant? selected = variants[0];
+            if (preference is not null)
+            {
+                SourceQuality? quality = preference.Select(variants.Where(variant => !variant.AlternateMedia)
+                    .Select(variant => variant.Quality).ToArray());
+                selected = variants.FirstOrDefault(variant => ReferenceEquals(variant.Quality, quality));
+                if (selected is null)
+                {
+                    return QualityPreference.Unavailable(qualities);
+                }
+            }
+
             ManifestResponse media = await ReadManifestAsync(selected.Url, cancellationToken).ConfigureAwait(false);
             if (media.Failure is not null)
             {
                 return media.Failure.Status == SourceStatus.Offline
-                    ? new SourceObservation(SourceStatus.Unknown, "A variante padrão do manifesto master está indisponível.")
+                    ? new SourceObservation(SourceStatus.Unknown, "A variante selecionada do manifesto master está indisponível.")
                         { Qualities = qualities, MediaNotFound = true }
                     : media.Failure with { Qualities = qualities };
             }
 
-            return ObserveMedia(media.Url, media.Playlist!, previous, qualities, !selected.AlternateMedia);
+            return ObserveMedia(media.Url, media.Playlist!, previous, qualities, !selected.AlternateMedia)
+                with { SelectedQuality = selected.Quality };
         }
         catch (Exception exception) when (exception is HttpRequestException or IOException)
         {
@@ -122,7 +147,8 @@ public sealed class HlsSourceProvider : ISourceProvider
         {
             Qualities = qualities,
             RecordingUrl = online && compatibleVariant ? url : null,
-            Manifest = new HlsProgress(path, playlist.Sequence, playlist.SegmentCount, tail, lastAdvance)
+            Manifest = new HlsProgress(path, playlist.Sequence, playlist.SegmentCount, tail, lastAdvance,
+                TimeSpan.FromSeconds(playlist.TargetDuration))
         };
     }
 
@@ -216,7 +242,16 @@ public sealed class HlsSourceProvider : ISourceProvider
                     int? height = dimensions is [_, var h] && int.TryParse(h, out int parsedHeight) && parsedHeight > 0
                         ? parsedHeight : null;
                     bool alternate = streamInfo.ContainsKey("AUDIO") || streamInfo.ContainsKey("VIDEO");
-                    playlist.Variants.Add(new Variant(mediaUrl, new SourceQuality(width, height, bandwidth), alternate));
+                    decimal? frameRate = decimal.TryParse(streamInfo.GetValueOrDefault("FRAME-RATE"), NumberStyles.AllowDecimalPoint,
+                        CultureInfo.InvariantCulture, out decimal fps) && fps > 0 ? fps : null;
+                    var quality = new SourceQuality(width, height, bandwidth)
+                    {
+                        FrameRate = frameRate,
+                        Codecs = streamInfo.GetValueOrDefault("CODECS"),
+                        Label = streamInfo.GetValueOrDefault("NAME"),
+                        VariantId = streamInfo.GetValueOrDefault("STABLE-VARIANT-ID") ?? streamInfo.GetValueOrDefault("NAME")
+                    };
+                    playlist.Variants.Add(new Variant(mediaUrl, quality, alternate));
                     streamInfo = null;
                 }
                 else if (segmentPending)

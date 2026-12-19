@@ -140,6 +140,23 @@ public sealed class StreamlinkSourceProviderTests
 
         Assert.Equal(RecordingStatus.Stopped, result.Status);
         await FFmpegRecorderIntegrationTests.AssertPlayableAsync(recording.OutputPath);
+
+        await source.GenerateLowVariantAsync();
+        source.SetResponse("multi.m3u8", RecordingSettingsTests.Master);
+        var master = new Uri(source.Url("multi.m3u8"));
+        var quality = new QualityPreference { Mode = QualityMode.MaximumHeight, Height = 200 };
+        SourceObservation selected = await provider.CheckAsync(master, null, quality, deadline.Token);
+        while (selected is { Status: SourceStatus.Unknown, Manifest: not null })
+        {
+            await Task.Delay(500, deadline.Token);
+            selected = await provider.CheckAsync(master, selected, quality, deadline.Token);
+        }
+
+        Assert.Equal(SourceStatus.Online, selected.Status);
+        Assert.Equal("/low-live.m3u8", selected.RecordingUrl?.AbsolutePath);
+        Assert.Equal(180, selected.SelectedQuality?.Height);
+        Assert.True((await provider.CheckAsync(master, selected,
+            quality with { Height = 179, Fallback = UnavailableQuality.Best }, deadline.Token)).QualityUnavailable);
     }
 
     private sealed class ToolFixture : IDisposable

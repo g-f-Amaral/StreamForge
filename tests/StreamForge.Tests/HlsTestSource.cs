@@ -33,13 +33,7 @@ internal sealed class HlsTestSource : IAsyncDisposable
         {
             if (generateMedia)
             {
-                await FFmpegRecorderIntegrationTests.RunToolAsync("ffmpeg",
-                    ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=480x270:rate=12",
-                     "-f", "lavfi", "-i", "sine=frequency=440", "-t", SegmentCount.ToString(),
-                     "-c:v", "mpeg2video", "-b:v", "2M", "-g", "12", "-c:a", "aac",
-                     "-f", "hls", "-hls_time", "1", "-hls_list_size", "0",
-                     "-hls_segment_filename", Path.Combine(source.media, "segment%d.ts"),
-                     Path.Combine(source.media, "vod.m3u8")]);
+                await source.GenerateMediaAsync("", "480x270");
             }
 
             source.listener.Start();
@@ -52,6 +46,17 @@ internal sealed class HlsTestSource : IAsyncDisposable
             throw;
         }
     }
+
+    public Task GenerateLowVariantAsync() => GenerateMediaAsync("low-", "320x180");
+
+    private Task GenerateMediaAsync(string prefix, string resolution) =>
+        FFmpegRecorderIntegrationTests.RunToolAsync("ffmpeg",
+            ["-nostdin", "-v", "error", "-f", "lavfi", "-i", $"testsrc2=size={resolution}:rate=12",
+             "-f", "lavfi", "-i", "sine=frequency=440", "-t", SegmentCount.ToString(),
+             "-c:v", "mpeg2video", "-b:v", "2M", "-g", "12", "-c:a", "aac",
+             "-f", "hls", "-hls_time", "1", "-hls_list_size", "0",
+             "-hls_segment_filename", Path.Combine(media, $"{prefix}segment%d.ts"),
+             Path.Combine(media, $"{prefix}vod.m3u8")]);
 
     public string Url(string name) => $"http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}/{name}";
 
@@ -142,9 +147,9 @@ internal sealed class HlsTestSource : IAsyncDisposable
         {
             body = response.Body;
         }
-        else if (name is "live.m3u8" or "stalled.m3u8")
+        else if (name is "live.m3u8" or "low-live.m3u8" or "stalled.m3u8")
         {
-            body = Encoding.ASCII.GetBytes(CreateLivePlaylist(stalled: name == "stalled.m3u8"));
+            body = Encoding.ASCII.GetBytes(CreateLivePlaylist(stalled: name == "stalled.m3u8", prefix: name == "low-live.m3u8" ? "low-" : ""));
         }
         else
         {
@@ -164,7 +169,7 @@ internal sealed class HlsTestSource : IAsyncDisposable
         }
     }
 
-    private string CreateLivePlaylist(bool stalled)
+    private string CreateLivePlaylist(bool stalled, string prefix)
     {
         int sequence = stalled ? 0 : (int)liveTime.Value.Elapsed.TotalSeconds;
         var playlist = new StringBuilder("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n");
@@ -177,7 +182,7 @@ internal sealed class HlsTestSource : IAsyncDisposable
                 playlist.Append("#EXT-X-DISCONTINUITY\n");
             }
 
-            playlist.Append($"#EXTINF:1.000000,\nsegment{index}.ts\n");
+            playlist.Append($"#EXTINF:1.000000,\n{prefix}segment{index}.ts\n");
         }
 
         return playlist.ToString();

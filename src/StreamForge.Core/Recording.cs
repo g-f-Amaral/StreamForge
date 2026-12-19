@@ -13,7 +13,11 @@ public enum RecordingStatus
 }
 
 public sealed record RecordingSnapshot(RecordingStatus Status, TimeSpan Elapsed, TimeSpan MediaDuration,
-    string? ErrorMessage);
+    string? ErrorMessage)
+{
+    public IReadOnlyList<string> OutputFiles { get; init; } = [];
+    public IReadOnlyList<string> PartialFiles { get; init; } = [];
+}
 
 public sealed class Recording
 {
@@ -26,6 +30,8 @@ public sealed class Recording
     private TimeSpan mediaDuration;
     private string? errorMessage;
     private Task? stopRequest;
+    private IReadOnlyList<string> outputFiles = [];
+    private IReadOnlyList<string> partialFiles = [];
 
     internal Recording(string outputPath)
     {
@@ -44,7 +50,8 @@ public sealed class Recording
     {
         lock (gate)
         {
-            return new RecordingSnapshot(status, elapsed.Elapsed, mediaDuration, errorMessage);
+            return new RecordingSnapshot(status, elapsed.Elapsed, mediaDuration, errorMessage)
+                { OutputFiles = outputFiles, PartialFiles = partialFiles };
         }
     }
 
@@ -76,6 +83,15 @@ public sealed class Recording
             {
                 mediaDuration = timestamp;
             }
+        }
+    }
+
+    internal void ReportFiles(string[] completed, string[] partial)
+    {
+        lock (gate)
+        {
+            outputFiles = Array.AsReadOnly(completed);
+            partialFiles = Array.AsReadOnly(partial);
         }
     }
 

@@ -95,8 +95,9 @@ public sealed class FFmpegRecorder
         RecordAsync(sourceUrl, outputPath, null, stopToken);
 
     internal async Task RecordAsync(string sourceUrl, string outputPath, Action<TimeSpan>? reportProgress,
-        CancellationToken stopToken)
+        CancellationToken stopToken, RecordingLimits? limits = null, Action<string[], string[]>? reportFiles = null)
     {
+        limits?.Validate();
         if (!Uri.TryCreate(sourceUrl, UriKind.Absolute, out Uri? source)
             || (source.Scheme != Uri.UriSchemeHttp && source.Scheme != Uri.UriSchemeHttps))
         {
@@ -122,7 +123,8 @@ public sealed class FFmpegRecorder
         }
 
         stopToken.ThrowIfCancellationRequested();
-        string workingPath = Path.Combine(directory, $".{Guid.NewGuid():N}.partial.mkv");
+        SegmentedOutput? segments = limits?.SegmentDuration is not null ? new SegmentedOutput(destination) : null;
+        string workingPath = segments?.WorkingDirectory ?? Path.Combine(directory, $".{Guid.NewGuid():N}.partial.mkv");
         var arguments = new List<string> { "-hide_banner", "-loglevel", "error", "-nostats", "-n", "-stdin" };
         if (reportProgress is not null)
         {
@@ -131,9 +133,39 @@ public sealed class FFmpegRecorder
 
         arguments.AddRange([
             "-protocol_whitelist", "http,https,tcp,tls,crypto", "-f", "hls", "-i", sourceUrl,
-            "-c", "copy", "-abort_on", "empty_output", "-f", "matroska", workingPath
+            "-c", "copy", "-abort_on", "empty_output"
         ]);
-        using var process = StartProcess(arguments, redirectInput: true, redirectOutput: reportProgress is not null);
+        if (limits?.MaximumDuration is { } maximumDuration)
+        {
+            arguments.AddRange(["-t", RecordingLimits.Seconds(maximumDuration)]);
+        }
+
+        if (segments is not null)
+        {
+            segments.AddArguments(arguments, limits!.SegmentDuration!.Value);
+        }
+        else
+        {
+            arguments.AddRange(["-f", "matroska", workingPath]);
+        }
+
+        try
+        {
+            await RecordProcessAsync(arguments, workingPath, destination, segments, reportProgress, reportFiles, stopToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception exception) when (segments is not null)
+        {
+            throw new IOException($"{exception.Message} Os segmentos gerados foram mantidos em {workingPath}.", exception);
+        }
+    }
+
+    private async Task RecordProcessAsync(List<string> arguments, string workingPath, string destination,
+        SegmentedOutput? segments, Action<TimeSpan>? reportProgress, Action<string[], string[]>? reportFiles,
+        CancellationToken stopToken)
+    {
+        using var process = StartProcess(arguments, redirectInput: true, redirectOutput: reportProgress is not null,
+            workingDirectory: segments?.WorkingDirectory);
         using StreamWriter input = process.StandardInput;
         using StreamReader errors = process.StandardError;
         using StreamReader? output = reportProgress is null ? null : process.StandardOutput;
@@ -150,12 +182,41 @@ public sealed class FFmpegRecorder
         }
 
         Task exit = process.WaitForExitAsync(exitWatch.Token);
-        await WaitWithCleanupAsync(WaitForRecordingAsync(process, input, exit, workingPath, stopToken), exit,
-            exitWatch, drain, readers).ConfigureAwait(false);
+        try
+        {
+            await WaitWithCleanupAsync(WaitForRecordingAsync(process, input, exit, workingPath, stopToken), exit,
+                exitWatch, drain, readers).ConfigureAwait(false);
+        }
+        catch
+        {
+            if (segments is not null && process.HasExited)
+            {
+                var (completed, partial) = segments.ReadFiles(workingPath);
+                reportFiles?.Invoke(completed, partial);
+            }
+
+            throw;
+        }
+
+        if (segments is not null)
+        {
+            var (completed, partial) = segments.ReadFiles(workingPath);
+            reportFiles?.Invoke(completed, partial);
+            if (process.ExitCode != 0 || completed.Length == 0 || partial.Length != 0)
+            {
+                throw new IOException($"O FFmpeg não concluiu a gravação segmentada (código {process.ExitCode})."
+                    + (detail is null ? string.Empty : $" {detail}"));
+            }
+
+            segments.Publish();
+            reportFiles?.Invoke(completed.Select(path => Path.Combine(segments.Destination, Path.GetFileName(path))).ToArray(), []);
+            return;
+        }
 
         var recording = new FileInfo(workingPath);
         if (process.ExitCode != 0 || !recording.Exists || recording.Length == 0)
         {
+            reportFiles?.Invoke([], recording.Exists ? [workingPath] : []);
             throw new IOException($"O FFmpeg não concluiu a gravação (código {process.ExitCode})."
                 + (detail is not null ? $" {detail}" : string.Empty)
                 + (recording.Exists ? $" O arquivo parcial está em {workingPath}." : string.Empty));
@@ -164,9 +225,11 @@ public sealed class FFmpegRecorder
         try
         {
             File.Move(workingPath, destination, overwrite: false);
+            reportFiles?.Invoke([destination], []);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
+            reportFiles?.Invoke([workingPath], []);
             throw new IOException($"Não foi possível mover a gravação para {destination}."
                 + $" O arquivo foi mantido em {workingPath}.", exception);
         }
@@ -280,7 +343,8 @@ public sealed class FFmpegRecorder
         return diagnostic;
     }
 
-    private Process StartProcess(IEnumerable<string> arguments, bool redirectInput = false, bool redirectOutput = false)
+    private Process StartProcess(IEnumerable<string> arguments, bool redirectInput = false, bool redirectOutput = false,
+        string? workingDirectory = null)
     {
         var startInfo = new ProcessStartInfo(executable)
         {
@@ -288,7 +352,8 @@ public sealed class FFmpegRecorder
             CreateNoWindow = true,
             RedirectStandardInput = redirectInput,
             RedirectStandardOutput = redirectOutput,
-            RedirectStandardError = true
+            RedirectStandardError = true,
+            WorkingDirectory = workingDirectory ?? string.Empty
         };
 
         foreach (string argument in arguments)

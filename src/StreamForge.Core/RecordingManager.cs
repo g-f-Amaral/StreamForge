@@ -12,14 +12,18 @@ public sealed class RecordingManager : IAsyncDisposable
         this.recorder = recorder ?? new FFmpegRecorder();
     }
 
-    public Recording StartRecording(string sourceUrl, string outputPath)
+    public Recording StartRecording(string sourceUrl, string outputPath) => StartRecording(sourceUrl, outputPath, new());
+
+    public Recording StartRecording(string sourceUrl, string outputPath, RecordingLimits limits)
     {
+        ArgumentNullException.ThrowIfNull(limits);
+        limits.Validate();
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(shutdown is not null, this);
             var recording = new Recording(outputPath);
             activeRecordings.Add(recording);
-            _ = RunAsync(recording, sourceUrl);
+            _ = RunAsync(recording, sourceUrl, limits);
             return recording;
         }
     }
@@ -41,12 +45,13 @@ public sealed class RecordingManager : IAsyncDisposable
         }
     }
 
-    private async Task RunAsync(Recording recording, string sourceUrl)
+    private async Task RunAsync(Recording recording, string sourceUrl, RecordingLimits limits)
     {
         string? error = null;
         try
         {
-            await recorder.RecordAsync(sourceUrl, recording.OutputPath, recording.ReportProgress, recording.StopToken)
+            await recorder.RecordAsync(sourceUrl, recording.OutputPath, recording.ReportProgress, recording.StopToken,
+                limits, recording.ReportFiles)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (recording.StopToken.IsCancellationRequested)
