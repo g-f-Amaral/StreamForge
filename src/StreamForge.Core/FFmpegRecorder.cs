@@ -30,11 +30,17 @@ public sealed class FFmpegRecorder
         executable = executablePath is null ? "ffmpeg" : Path.GetFullPath(executablePath);
     }
 
-    public async Task<string> GetVersionAsync(CancellationToken cancellationToken = default)
+    public Task<string> GetVersionAsync(CancellationToken cancellationToken = default) =>
+        GetVersionAsync("FFmpeg", null, cancellationToken);
+
+    internal static Task<string> GetFFprobeVersionAsync(string? executablePath, CancellationToken cancellationToken) =>
+        new FFmpegRecorder(executablePath).GetVersionAsync("ffprobe", executablePath is null ? "ffprobe" : null, cancellationToken);
+
+    private async Task<string> GetVersionAsync(string tool, string? executableOverride, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        using var process = StartProcess(["-version"], redirectOutput: true);
+        using var process = StartProcess(["-version"], redirectOutput: true, executableOverride: executableOverride, tool: tool);
         using StreamReader output = process.StandardOutput;
         using StreamReader errors = process.StandardError;
         using var drain = new CancellationTokenSource();
@@ -56,20 +62,20 @@ public sealed class FFmpegRecorder
         }, drainToken);
 
         Task exit = process.WaitForExitAsync(exitWatch.Token);
-        await WaitWithCleanupAsync(WaitForVersionAsync(process, exit, cancellationToken), exit, exitWatch, drain,
+        await WaitWithCleanupAsync(WaitForVersionAsync(process, exit, tool, cancellationToken), exit, exitWatch, drain,
             [versionReader, diagnostic]).ConfigureAwait(false);
 
         using var lines = new StringReader(versionOutput ?? string.Empty);
         string? version = lines.ReadLine();
-        if (process.ExitCode != 0 || version?.StartsWith("ffmpeg version ", StringComparison.Ordinal) != true)
+        if (process.ExitCode != 0 || version?.StartsWith($"{tool.ToLowerInvariant()} version ", StringComparison.Ordinal) != true)
         {
-            throw new InvalidOperationException("O executável indicado não retornou uma versão válida do FFmpeg.");
+            throw new InvalidOperationException($"O executável indicado não retornou uma versão válida de {tool}.");
         }
 
         return version;
     }
 
-    private static async Task WaitForVersionAsync(Process process, Task exit, CancellationToken cancellationToken)
+    private static async Task WaitForVersionAsync(Process process, Task exit, string tool, CancellationToken cancellationToken)
     {
         try
         {
@@ -78,7 +84,7 @@ public sealed class FFmpegRecorder
         catch (TimeoutException exception)
         {
             await KillAsync(process, exit).ConfigureAwait(false);
-            throw new TimeoutException("O FFmpeg não respondeu à consulta de versão.", exception);
+            throw new TimeoutException($"O executável {tool} não respondeu à consulta de versão.", exception);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -349,9 +355,9 @@ public sealed class FFmpegRecorder
     }
 
     private Process StartProcess(IEnumerable<string> arguments, bool redirectInput = false, bool redirectOutput = false,
-        string? workingDirectory = null)
+        string? workingDirectory = null, string? executableOverride = null, string tool = "FFmpeg")
     {
-        var startInfo = new ProcessStartInfo(executable)
+        var startInfo = new ProcessStartInfo(executableOverride ?? executable)
         {
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -369,12 +375,12 @@ public sealed class FFmpegRecorder
         try
         {
             return Process.Start(startInfo)
-                ?? throw new InvalidOperationException("Não foi possível iniciar o processo do FFmpeg.");
+                ?? throw new InvalidOperationException($"Não foi possível iniciar o processo de {tool}.");
         }
         catch (Win32Exception exception)
         {
             throw new InvalidOperationException(
-                "Não foi possível iniciar o FFmpeg. Verifique o PATH ou o caminho do executável.", exception);
+                $"Não foi possível iniciar o executável {tool}. Verifique o PATH ou o caminho do executável.", exception);
         }
     }
 

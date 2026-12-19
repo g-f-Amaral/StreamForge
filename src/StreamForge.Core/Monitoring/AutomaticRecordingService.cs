@@ -1,4 +1,5 @@
 using System.Globalization;
+using StreamForge.Core.Persistence;
 
 namespace StreamForge.Core.Monitoring;
 
@@ -16,7 +17,8 @@ public enum AutomaticRecordingFailure
     IncompatibleMedia,
     Restricted,
     RecorderFailed,
-    QualityUnavailable
+    QualityUnavailable,
+    PersistenceFailed
 }
 
 public sealed record AutomaticSourceSnapshot(SourceSnapshot Source, SourceMode Mode, bool Resolving,
@@ -27,7 +29,7 @@ public sealed record AutomaticSourceSnapshot(SourceSnapshot Source, SourceMode M
 }
 
 /// <summary>Coordinates source monitoring and recording, and owns both services for shutdown.</summary>
-public sealed class AutomaticRecordingService : IAsyncDisposable
+public sealed partial class AutomaticRecordingService : IAsyncDisposable
 {
     private const int MaxResolutionFailures = 3;
     private static readonly TimeSpan ResolutionTimeout = TimeSpan.FromSeconds(20);
@@ -45,11 +47,18 @@ public sealed class AutomaticRecordingService : IAsyncDisposable
     public AutomaticRecordingService(IEnumerable<ISourceProvider> providers, string outputDirectory,
         RecordingManager? recorder = null, StreamlinkSourceProvider? streamlink = null,
         int maxConcurrentResolutions = 4, TimeProvider? clock = null)
+        : this(providers, outputDirectory, recorder, streamlink, true, maxConcurrentResolutions, clock)
+    {
+    }
+
+    private AutomaticRecordingService(IEnumerable<ISourceProvider> providers, string outputDirectory,
+        RecordingManager? recorder, StreamlinkSourceProvider? streamlink, bool requireExistingDirectory,
+        int maxConcurrentResolutions = 4, TimeProvider? clock = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(outputDirectory);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxConcurrentResolutions);
         directory = Path.GetFullPath(outputDirectory);
-        if (!Directory.Exists(directory))
+        if (requireExistingDirectory && !Directory.Exists(directory))
         {
             throw new DirectoryNotFoundException("A pasta de gravações não existe.");
         }
@@ -63,18 +72,38 @@ public sealed class AutomaticRecordingService : IAsyncDisposable
     }
 
     public MonitoredSource Register(string name, Uri url, TimeSpan pollInterval, SourceMode mode = SourceMode.Monitoring) =>
-        Register(name, url, pollInterval, mode, new());
+        RegisterCore(name, url, pollInterval, mode, null);
+
+    public MonitoredSource Register(string name, Uri url, SourceMode mode = SourceMode.Monitoring) =>
+        RegisterCore(name, url, null, mode, null);
 
     public MonitoredSource Register(string name, Uri url, TimeSpan pollInterval, SourceMode mode, RecordingSettings settings)
     {
-        ValidateMode(mode);
         ArgumentNullException.ThrowIfNull(settings);
-        settings = settings.Validate();
+        return RegisterCore(name, url, pollInterval, mode, settings);
+    }
+
+    private MonitoredSource RegisterCore(string name, Uri url, TimeSpan? pollInterval, SourceMode mode,
+        RecordingSettings? settings)
+    {
+        ValidateMode(mode);
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(shutdown is not null, this);
-            MonitoredSource source = monitor.Register(name, url, pollInterval, mode != SourceMode.Disabled);
-            entries.Add(source.Id, new Entry(source, monitor.GetProvider(source.Id), mode, settings));
+            settings ??= preferences?.RecordingDefaults ?? new();
+            if (preferences is { } defaults)
+            {
+                SavedSettings.ValidateRegistrationUrl(url);
+                settings = settings with { OutputDirectory = settings.OutputDirectory ?? defaults.RecordingDirectory };
+                ApplicationPreferences.ValidatePath(settings.OutputDirectory);
+            }
+
+            settings = settings.Validate(requireExistingDirectory: store is null);
+            var (source, provider) = monitor.PrepareSource(name, url,
+                pollInterval ?? preferences?.PollInterval ?? TimeSpan.FromSeconds(30));
+            var entry = new Entry(source, provider, mode, settings);
+            SaveSettings(changed: entry.Save());
+            AddEntry(entry);
             return source;
         }
     }
@@ -82,11 +111,18 @@ public sealed class AutomaticRecordingService : IAsyncDisposable
     public void SetRecordingSettings(Guid sourceId, RecordingSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
-        settings = settings.Validate();
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(shutdown is not null, this);
             Entry entry = entries[sourceId];
+            if (preferences is not null)
+            {
+                settings = settings with { OutputDirectory = settings.OutputDirectory ?? entry.Settings.OutputDirectory };
+                ApplicationPreferences.ValidatePath(settings.OutputDirectory!);
+            }
+
+            settings = settings.Validate(requireExistingDirectory: store is null);
+            SaveSettings(changed: entry.Save() with { Settings = settings });
             entry.Settings = settings;
             entry.Pending?.Cancel();
             if (entry.Failure == AutomaticRecordingFailure.QualityUnavailable && entry.Broadcast is { } broadcast)
@@ -113,6 +149,7 @@ public sealed class AutomaticRecordingService : IAsyncDisposable
                 return;
             }
 
+            SaveSettings(changed: entry.Save() with { Mode = mode });
             entry.Mode = mode;
             monitor.SetEnabled(sourceId, mode != SourceMode.Disabled);
             if (entry.Pending is { } pending && (mode == SourceMode.Disabled
@@ -174,7 +211,7 @@ public sealed class AutomaticRecordingService : IAsyncDisposable
             }
             else if (entry.Pending is { } pending)
             {
-                pending.Broadcast.Handled = true;
+                ClaimBroadcast(entry, pending.Broadcast, stopping: true);
                 pending.Cancel();
                 resolving = entry.Worker;
             }
@@ -216,8 +253,22 @@ public sealed class AutomaticRecordingService : IAsyncDisposable
         finally
         {
             resolutionCapacity.Dispose();
-            await recorder.DisposeAsync().ConfigureAwait(false);
-            await Task.WhenAll(entries.Values.Select(entry => entry.RecordingWatcher)).ConfigureAwait(false);
+            try
+            {
+                await recorder.DisposeAsync().ConfigureAwait(false);
+                await Task.WhenAll(entries.Values.Select(entry => entry.RecordingWatcher)).ConfigureAwait(false);
+                lock (gate)
+                {
+                    if (persistenceDirty)
+                    {
+                        SaveSettings();
+                    }
+                }
+            }
+            finally
+            {
+                store?.Dispose();
+            }
         }
     }
 
@@ -236,6 +287,12 @@ public sealed class AutomaticRecordingService : IAsyncDisposable
             if (snapshot.Observation.Status == SourceStatus.Offline)
             {
                 entry.Broadcast = null;
+                entry.AwaitingIdentity = false;
+                if (entry.WaitForOffline && SaveRuntimeChange(entry.Save() with { WaitForOffline = false }))
+                {
+                    entry.WaitForOffline = false;
+                }
+
                 entry.Failure = null;
                 entry.Pending?.Cancel();
             }
@@ -288,7 +345,8 @@ public sealed class AutomaticRecordingService : IAsyncDisposable
     {
         RefreshRecording(entry);
         if (entry.Mode == SourceMode.AutomaticRecording && CanStart(entry)
-            && entry.Broadcast is { Handled: false } broadcast && entry.Observed is { } observed
+            && entry.Broadcast is { Handled: false } broadcast && !SuppressRestoredBroadcast(entry, broadcast.Id)
+            && entry.Observed is { } observed
             && broadcast.RetryAt <= clock.GetUtcNow())
         {
             StartResolution(entry, broadcast, observed.Observation, automatic: true, CancellationToken.None);
@@ -333,7 +391,13 @@ public sealed class AutomaticRecordingService : IAsyncDisposable
                     return null;
                 }
 
-                pending.Broadcast.Handled = true;
+                if (!ClaimBroadcast(entry, pending.Broadcast))
+                {
+                    entry.Failure = AutomaticRecordingFailure.PersistenceFailed;
+                    pending.Broadcast.RetryAt = clock.GetUtcNow() + entry.Source.PollInterval;
+                    return null;
+                }
+
                 pending.Broadcast.Probe = null;
                 try
                 {
@@ -534,10 +598,14 @@ public sealed class AutomaticRecordingService : IAsyncDisposable
             entry.Failure = AutomaticRecordingFailure.RecorderFailed;
         }
         else if (entry.LastRecording.Status == RecordingStatus.Completed
-            && entry.AfterSession == AfterRecording.DisableSource && shutdown is null)
+            && entry.AfterSession == AfterRecording.DisableSource)
         {
             entry.Mode = SourceMode.Disabled;
-            monitor.SetEnabled(entry.Source.Id, false);
+            SaveRuntimeChange();
+            if (shutdown is null)
+            {
+                monitor.SetEnabled(entry.Source.Id, false);
+            }
         }
     }
 
@@ -577,6 +645,11 @@ public sealed class AutomaticRecordingService : IAsyncDisposable
         public Task RecordingWatcher { get; set; } = Task.CompletedTask;
         public RecordingSnapshot? LastRecording { get; set; }
         public AutomaticRecordingFailure? Failure { get; set; }
+        public string? HandledBroadcast { get; set; }
+        public bool WaitForOffline { get; set; }
+        public bool AwaitingIdentity { get; set; }
+
+        public SavedSource Save() => new(Source, Mode, Settings, HandledBroadcast, WaitForOffline);
     }
 
     private sealed class Broadcast

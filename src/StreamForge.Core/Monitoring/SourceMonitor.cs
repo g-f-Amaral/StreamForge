@@ -33,28 +33,42 @@ public sealed class SourceMonitor : IAsyncDisposable
 
     public MonitoredSource Register(string name, Uri url, TimeSpan pollInterval, bool enabled = true)
     {
+        var (source, provider) = PrepareSource(name, url, pollInterval);
+        Register(source, provider, enabled);
+        return source;
+    }
+
+    internal (MonitoredSource Source, ISourceProvider Provider) PrepareSource(string name, Uri url, TimeSpan pollInterval,
+        Guid? id = null, string? providerId = null)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentNullException.ThrowIfNull(url);
+        ValidatePollInterval(pollInterval);
+        ISourceProvider provider = providers.FirstOrDefault(candidate => (providerId is null || candidate.Id == providerId)
+            && candidate.CanHandle(url))
+            ?? throw new ArgumentException("O provedor da fonte está indisponível ou não reconhece a URL informada.", nameof(url));
+        return (new MonitoredSource(id ?? Guid.NewGuid(), name.Trim(), url, provider.Id, pollInterval), provider);
+    }
+
+    internal static void ValidatePollInterval(TimeSpan pollInterval)
+    {
         if (pollInterval < TimeSpan.FromSeconds(1) || pollInterval > MaxDelay)
         {
             throw new ArgumentOutOfRangeException(nameof(pollInterval), "Use um intervalo entre um segundo e um dia.");
         }
+    }
 
-        ISourceProvider provider = providers.FirstOrDefault(candidate => candidate.CanHandle(url))
-            ?? throw new ArgumentException("Nenhum provedor reconhece a URL informada.", nameof(url));
-
+    internal void Register(MonitoredSource source, ISourceProvider provider, bool enabled)
+    {
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(shutdown is not null, this);
-            var source = new MonitoredSource(Guid.NewGuid(), name.Trim(), url, provider.Id, pollInterval);
             var entry = new Entry(source, provider);
             entries.Add(source.Id, entry);
             if (enabled)
             {
                 Enable(entry);
             }
-
-            return source;
         }
     }
 
@@ -85,14 +99,6 @@ public sealed class SourceMonitor : IAsyncDisposable
         lock (gate)
         {
             return entries.Values.Select(entry => entry.Snapshot).ToArray();
-        }
-    }
-
-    internal ISourceProvider GetProvider(Guid id)
-    {
-        lock (gate)
-        {
-            return entries[id].Provider;
         }
     }
 

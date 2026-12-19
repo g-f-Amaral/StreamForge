@@ -77,7 +77,7 @@ public sealed record RecordingSettings
     public RecordingLimits Limits { get; init; } = new();
     public AfterRecording AfterCompletion { get; init; }
 
-    internal RecordingSettings Validate()
+    internal RecordingSettings Validate(bool requireExistingDirectory = true)
     {
         ArgumentNullException.ThrowIfNull(Quality);
         ArgumentNullException.ThrowIfNull(Limits);
@@ -94,7 +94,7 @@ public sealed record RecordingSettings
         }
 
         string path = Path.GetFullPath(OutputDirectory);
-        if (!Directory.Exists(path))
+        if (requireExistingDirectory && !Directory.Exists(path))
         {
             throw new DirectoryNotFoundException($"A pasta de gravações não existe: {path}");
         }
